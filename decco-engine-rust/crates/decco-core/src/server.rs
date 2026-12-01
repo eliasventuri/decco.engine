@@ -107,6 +107,13 @@ pub struct ReorderBody {
     pub order: Vec<String>,
 }
 
+#[cfg(feature = "lan-server")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LanManagementBody {
+    enabled: Option<bool>,
+}
+
 async fn handle_download_reorder(
     State(state): State<AppState>,
     Json(body): Json<ReorderBody>,
@@ -308,7 +315,19 @@ pub fn build_router(state: AppState) -> Router {
     #[cfg(feature = "lan-server")]
     let router = router
         .route("/lan/status", get(handle_lan_status))
-        .route("/lan/bind-owner", axum::routing::post(handle_lan_bind_owner));
+        .route("/lan/bind-owner", axum::routing::post(handle_lan_bind_owner))
+        .route(
+            "/lan/sharing",
+            axum::routing::post(handle_lan_sharing_set),
+        )
+        .route(
+            "/lan/pairing/open",
+            axum::routing::post(handle_lan_pairing_open),
+        )
+        .route(
+            "/lan/devices/revoke",
+            axum::routing::post(handle_lan_revoke_devices),
+        );
 
     router
         .layer(middleware::from_fn_with_state(
@@ -342,6 +361,45 @@ async fn handle_lan_bind_owner(
         .into_response(),
         Err(msg) => (StatusCode::UNAUTHORIZED, Json(json!({ "error": msg }))).into_response(),
     }
+}
+
+#[cfg(feature = "lan-server")]
+async fn handle_lan_sharing_set(
+    State(state): State<AppState>,
+    Json(body): Json<LanManagementBody>,
+) -> Response {
+    let Some(enabled) = body.enabled else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Missing enabled value" })),
+        )
+            .into_response();
+    };
+    state.lan_mgr.set_enabled(enabled);
+    Json(json!({ "status": "updated", "enabled": enabled })).into_response()
+}
+
+#[cfg(feature = "lan-server")]
+async fn handle_lan_pairing_open(
+    State(state): State<AppState>,
+    Json(_body): Json<LanManagementBody>,
+) -> Response {
+    state.lan_mgr.open_temporary_pairing_window(60);
+    Json(json!({
+        "status": "opened",
+        "durationSecs": 60,
+        "pairingWindowRemainingSecs": 60
+    }))
+    .into_response()
+}
+
+#[cfg(feature = "lan-server")]
+async fn handle_lan_revoke_devices(
+    State(state): State<AppState>,
+    Json(_body): Json<LanManagementBody>,
+) -> Response {
+    state.lan_mgr.revoke_all_paired_devices();
+    Json(json!({ "status": "revoked" })).into_response()
 }
 
 #[cfg(feature = "lan-server")]
@@ -1822,6 +1880,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_proto.status(), 400);
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "lan-server")]
+    #[tokio::test]
+    async fn lan_management_routes_allow_local_web_clients_without_account_login() {
+        let (port, engine, dir) = spawn_test_server(None).await;
+        let base = format!("http://127.0.0.1:{}", port);
+        let client = reqwest::Client::new();
+
+        let untrusted_origin = client
+            .post(format!("{}/lan/sharing", base))
+            .header("Origin", "https://evil.example")
+            .json(&json!({ "enabled": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(untrusted_origin.status(), 403);
+
+        let sharing = client
+            .post(format!("{}/lan/sharing", base))
+            .header("Origin", "http://localhost:3000")
+            .json(&json!({ "enabled": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sharing.status(), 200);
+
+        let pairing = client
+            .post(format!("{}/lan/pairing/open", base))
+            .header("Origin", "http://localhost:3000")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pairing.status(), 200);
+
+        let revoke = client
+            .post(format!("{}/lan/devices/revoke", base))
+            .header("Origin", "http://localhost:3000")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke.status(), 200);
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(dir);

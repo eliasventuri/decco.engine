@@ -652,7 +652,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "decco-android"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "decco-core",
  "jni",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "decco-core"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "decco-desktop"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "anyhow",
  "decco-core",

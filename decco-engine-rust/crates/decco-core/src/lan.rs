@@ -55,7 +55,18 @@ pub struct LanStatusSummary {
     pub has_owner: bool,
     pub owner_email: Option<String>,
     pub paired_devices_count: usize,
+    pub paired_devices: Vec<PairedLanDeviceSummary>,
+    pub pairing_window_remaining_secs: u64,
     pub local_ips: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedLanDeviceSummary {
+    pub device_id: String,
+    pub device_name: String,
+    pub paired_at_ms: u64,
+    pub last_seen_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -292,6 +303,22 @@ impl LanSecurityManager {
             .map(|(ip, _)| ip.to_string())
             .collect();
         let guard = self.store.read();
+        let mut paired_devices: Vec<_> = guard
+            .paired_devices
+            .values()
+            .map(|device| PairedLanDeviceSummary {
+                device_id: device.device_id.clone(),
+                device_name: device.device_name.clone(),
+                paired_at_ms: device.paired_at_ms,
+                last_seen_ms: device.last_seen_ms,
+            })
+            .collect();
+        paired_devices.sort_by(|a, b| b.paired_at_ms.cmp(&a.paired_at_ms));
+        let pairing_window_until_ms = *self.open_pairing_until_ms.read();
+        let pairing_window_remaining_secs = pairing_window_until_ms
+            .saturating_sub(now_ms())
+            .saturating_add(999)
+            / 1000;
         LanStatusSummary {
             enabled: guard.enabled,
             https_port: *self.bound_https_port.read(),
@@ -302,6 +329,8 @@ impl LanSecurityManager {
             has_owner: guard.owner_user_id.is_some(),
             owner_email: guard.owner_email.clone(),
             paired_devices_count: guard.paired_devices.len(),
+            paired_devices,
+            pairing_window_remaining_secs,
             local_ips,
         }
     }
