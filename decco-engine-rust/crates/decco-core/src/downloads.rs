@@ -635,10 +635,18 @@ impl DownloadsManager {
             return existing_active.meta.clone();
         }
 
-        let download_dir_path = self
-            .config
-            .completed_downloads_dir
-            .join(&clean_hash[..clean_hash.len().min(16)]);
+        let existing_download_dir = self
+            .db
+            .read()
+            .downloads
+            .get(&download_id)
+            .map(|item| PathBuf::from(&item.download_dir))
+            .filter(|path| path.is_dir());
+        let download_dir_path = existing_download_dir.unwrap_or_else(|| {
+            self.config
+                .completed_downloads_dir
+                .join(&clean_hash[..clean_hash.len().min(16)])
+        });
         let download_dir_str = download_dir_path.to_string_lossy().to_string();
 
         // Concurrency & same-pack serialization check:
@@ -1448,6 +1456,56 @@ impl DownloadsManager {
         self.save_downloads_meta();
         self.broadcast_download_events();
         count
+    }
+
+    pub fn active_download_hashes(&self) -> HashSet<String> {
+        self.active_downloads
+            .read()
+            .values()
+            .filter(|download| {
+                download.meta.status == "downloading" || download.meta.status == "loading"
+            })
+            .map(|download| download.meta.hash.clone())
+            .collect()
+    }
+
+    pub fn has_pending_downloads(&self) -> bool {
+        if self.active_downloads.read().values().any(|download| {
+            download.meta.status == "downloading" || download.meta.status == "loading"
+        }) {
+            return true;
+        }
+        self.db
+            .read()
+            .downloads
+            .values()
+            .any(|download| download.status == "queued")
+    }
+
+    pub fn prepare_for_shutdown(&self) {
+        if let Some(handle) = self.auto_resume_handle.write().take() {
+            handle.abort();
+        }
+
+        let active_keys: Vec<String> = self.active_downloads.read().keys().cloned().collect();
+        for download_id in active_keys {
+            let active = self.active_downloads.write().remove(&download_id);
+            if let Some(mut active) = active {
+                if let Some(handle) = active.poll_handle.take() {
+                    handle.abort();
+                }
+                if let Some(handle) = active.stalled_handle.take() {
+                    handle.abort();
+                }
+                if active.meta.status == "downloading" || active.meta.status == "loading" {
+                    active.meta.status = "queued".to_string();
+                }
+                self.db.write().downloads.insert(download_id, active.meta);
+            }
+        }
+
+        self.save_downloads_meta();
+        self.broadcast_download_events();
     }
 
     pub fn resume_all_downloads(self: &Arc<Self>) -> usize {

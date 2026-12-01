@@ -39,7 +39,7 @@ fn get_runtime() -> &'static AndroidEngineRuntime {
     })
 }
 
-/// JNI Entrypoint: `com.decco.core.engine.RustEngineBridge.startEngine(baseDir: String, port: Int, isTvMode: Boolean): Int`
+/// JNI Entrypoint: `com.decco.core.engine.RustEngineBridge.startEngine(baseDir: String, port: Int, isTvMode: Boolean, downloadsDir: String): Int`
 #[no_mangle]
 pub extern "system" fn Java_com_decco_core_engine_RustEngineBridge_startEngine<'local>(
     mut env: JNIEnv<'local>,
@@ -47,8 +47,13 @@ pub extern "system" fn Java_com_decco_core_engine_RustEngineBridge_startEngine<'
     base_dir: JString<'local>,
     port: jint,
     is_tv_mode: jboolean,
+    downloads_dir: JString<'local>,
 ) -> jint {
     let base_dir_str: String = match env.get_string(&base_dir) {
+        Ok(s) => s.into(),
+        Err(_) => return -1,
+    };
+    let downloads_dir_str: String = match env.get_string(&downloads_dir) {
         Ok(s) => s.into(),
         Err(_) => return -1,
     };
@@ -65,6 +70,14 @@ pub extern "system" fn Java_com_decco_core_engine_RustEngineBridge_startEngine<'
     }
 
     let mut config = EngineConfig::new(PathBuf::from(base_dir_str), tv_mode);
+    if !downloads_dir_str.trim().is_empty() {
+        let downloads_dir = PathBuf::from(downloads_dir_str);
+        if std::fs::create_dir_all(&downloads_dir).is_err() {
+            return -1;
+        }
+        // Keep metadata in app-private storage while placing completed files on removable storage.
+        config.completed_downloads_dir = downloads_dir;
+    }
     if port > 0 {
         config.ports = vec![port as u16, 18889, 18888];
     }
@@ -214,18 +227,34 @@ pub extern "system" fn Java_com_decco_core_engine_RustEngineBridge_hasActiveDown
     let runtime = get_runtime();
     let guard = runtime.engine.lock();
     if let Some(ref engine) = *guard {
-        let has_active = engine
-            .state
-            .downloads_mgr
-            .active_downloads
-            .read()
-            .values()
-            .any(|dl| dl.meta.status == "downloading" || dl.meta.status == "loading");
-        if has_active {
+        if engine.state.downloads_mgr.has_pending_downloads() {
             return JNI_TRUE;
         }
     }
     0
+}
+
+/// JNI Entrypoint: `com.decco.core.engine.RustEngineBridge.getActiveHashesJson(): String`
+#[no_mangle]
+pub extern "system" fn Java_com_decco_core_engine_RustEngineBridge_getActiveHashesJson<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let runtime = get_runtime();
+    let guard = runtime.engine.lock();
+    let json_str = guard
+        .as_ref()
+        .and_then(|engine| {
+            let mut hashes: Vec<String> =
+                engine.state.active_torrent_hashes().into_iter().collect();
+            hashes.sort();
+            serde_json::to_string(&hashes).ok()
+        })
+        .unwrap_or_else(|| "[]".to_string());
+
+    env.new_string(json_str)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }
 
 /// JNI Entrypoint: `com.decco.core.engine.RustEngineBridge.pauseAllTorrents()`

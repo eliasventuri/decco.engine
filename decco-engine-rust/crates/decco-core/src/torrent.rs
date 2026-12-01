@@ -492,6 +492,14 @@ impl TorrentEngineManager {
         }
     }
 
+    pub fn active_hashes(&self) -> HashSet<String> {
+        let mut hashes: HashSet<String> = self.active_engines.read().keys().cloned().collect();
+        if let Some(hash) = self.active_streaming_hash.read().as_ref() {
+            hashes.insert(hash.clone());
+        }
+        hashes
+    }
+
     /// Broadcasts the current `EngineStatusResponse` for `hash` to any connected SSE listeners (`/status/events/:hash`).
     pub fn broadcast_stream_status(&self, hash: &str) {
         if self.status_tx.receiver_count() == 0 {

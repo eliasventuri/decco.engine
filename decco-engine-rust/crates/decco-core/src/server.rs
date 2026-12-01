@@ -48,6 +48,20 @@ pub struct AppState {
     pub http_client: reqwest::Client,
 }
 
+impl AppState {
+    pub fn active_torrent_hashes(&self) -> HashSet<String> {
+        let mut hashes = self.torrent_mgr.active_hashes();
+        hashes.extend(self.downloads_mgr.active_download_hashes());
+        hashes
+    }
+
+    pub fn protected_cache_hashes(&self) -> HashSet<String> {
+        let mut hashes = self.downloads_mgr.protected_download_hashes();
+        hashes.extend(self.active_torrent_hashes());
+        hashes
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct StartStreamQuery {
@@ -692,9 +706,10 @@ async fn handle_status_events(
 }
 
 async fn handle_cache_clear(State(state): State<AppState>) -> impl IntoResponse {
-    let protected = state.downloads_mgr.protected_download_hashes();
+    let active_hashes = state.active_torrent_hashes();
+    let protected = state.protected_cache_hashes();
     state.torrent_mgr.destroy_engines_except(&protected);
-    match state.cache_mgr.clear_all_streaming_cache() {
+    match state.cache_mgr.clear_all_streaming_cache(&active_hashes) {
         Ok(()) => (
             StatusCode::OK,
             Json(json!({ "status": "ok", "cleared": true })),

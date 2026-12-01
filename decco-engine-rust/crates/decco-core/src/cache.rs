@@ -181,21 +181,47 @@ impl CacheManager {
     }
 
     /// Clears all streaming cache files without touching completed-downloads
-    pub fn clear_all_streaming_cache(&self) -> anyhow::Result<()> {
+    pub fn clear_all_streaming_cache(
+        &self,
+        protected_hashes: &HashSet<String>,
+    ) -> anyhow::Result<()> {
         info!("[Cache] Clearing streaming cache only (downloads are NOT affected)...");
+        let protected_hashes: HashSet<String> = protected_hashes
+            .iter()
+            .map(|hash| hash.trim().to_ascii_lowercase())
+            .filter(|hash| !hash.is_empty())
+            .collect();
         {
             let mut guard = self.meta.write();
-            guard.torrents.clear();
+            guard
+                .torrents
+                .retain(|hash, _| protected_hashes.contains(&hash.to_ascii_lowercase()));
         }
         self.save_to_disk();
 
-        let protected = ["cache-meta.json", "decco-engine.log", "update-info.json", "dht.json"];
+        let protected = [
+            "cache-meta.json",
+            "decco-engine.log",
+            "update-info.json",
+            "dht.json",
+        ];
         if let Ok(entries) = std::fs::read_dir(&self.config.streaming_cache_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     if !protected.contains(&name) {
                         if path.is_dir() {
+                            let normalized_name = name.to_ascii_lowercase();
+                            let is_protected_hash_dir = protected_hashes.iter().any(|hash| {
+                                hash.get(..16)
+                                    .map(|prefix| prefix == normalized_name)
+                                    .unwrap_or(false)
+                            });
+                            if (name == "torrent-stream" && !protected_hashes.is_empty())
+                                || is_protected_hash_dir
+                            {
+                                continue;
+                            }
                             let _ = std::fs::remove_dir_all(&path);
                         } else {
                             let _ = std::fs::remove_file(&path);
@@ -206,6 +232,51 @@ impl CacheManager {
         }
         info!("[Cache] Streaming cache cleared successfully");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::EngineConfig;
+
+    #[test]
+    fn clear_cache_preserves_active_hash_directories() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "decco_cache_test_{}_{}",
+            std::process::id(),
+            crate::config::now_ms()
+        ));
+        let config = EngineConfig::new(base_dir.clone(), false);
+        let active_hash = "0123456789abcdef0123456789abcdef01234567";
+        let active_dir = config.streaming_cache_dir.join(&active_hash[..16]);
+        let stale_dir = config.streaming_cache_dir.join("aaaaaaaaaaaaaaaa");
+        let torrent_cache_dir = config.streaming_cache_dir.join("torrent-stream");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::create_dir_all(&torrent_cache_dir).unwrap();
+        std::fs::write(active_dir.join("stream.part"), b"active").unwrap();
+        std::fs::write(stale_dir.join("stream.part"), b"stale").unwrap();
+        std::fs::write(torrent_cache_dir.join("active.torrent"), b"torrent").unwrap();
+
+        let manager = CacheManager::new(config);
+        manager.add_torrent(active_hash, None, None, None);
+        manager.add_torrent("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", None, None, None);
+        let protected_hashes = HashSet::from([active_hash.to_string()]);
+        manager
+            .clear_all_streaming_cache(&protected_hashes)
+            .unwrap();
+
+        assert!(active_dir.join("stream.part").exists());
+        assert!(torrent_cache_dir.join("active.torrent").exists());
+        assert!(!stale_dir.exists());
+        assert!(manager.meta.read().torrents.contains_key(active_hash));
+        assert!(!manager
+            .meta
+            .read()
+            .torrents
+            .contains_key("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        let _ = std::fs::remove_dir_all(base_dir);
     }
 }
 

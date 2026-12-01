@@ -118,15 +118,18 @@ impl DeccoEngine {
     }
 
     pub fn clear_cache(&self) -> anyhow::Result<()> {
-        let protected = self.state.downloads_mgr.protected_download_hashes();
+        let active_hashes = self.state.active_torrent_hashes();
+        let protected = self.state.protected_cache_hashes();
         self.state.torrent_mgr.destroy_engines_except(&protected);
-        self.state.cache_mgr.clear_all_streaming_cache()
+        self.state
+            .cache_mgr
+            .clear_all_streaming_cache(&active_hashes)
     }
 
     /// Stops active download/stream work while keeping the engine object reusable.
     pub fn shutdown(&self) {
+        self.state.downloads_mgr.prepare_for_shutdown();
         self.state.torrent_mgr.destroy_all_engines();
-        self.state.downloads_mgr.pause_all_downloads();
         let _ = self.state.shutdown.send(true);
     }
 }
