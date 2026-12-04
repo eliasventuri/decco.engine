@@ -104,6 +104,7 @@ pub struct LanSecurityManager {
     pair_rate_limits: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     udp_rate_limits: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     subnet_cache: RwLock<Option<(Instant, Vec<(Ipv4Addr, u8)>)>>,
+    pub status_notify: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl LanSecurityManager {
@@ -121,6 +122,7 @@ impl LanSecurityManager {
             pair_rate_limits: Mutex::new(HashMap::new()),
             udp_rate_limits: Mutex::new(HashMap::new()),
             subnet_cache: RwLock::new(None),
+            status_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -222,12 +224,14 @@ impl LanSecurityManager {
     pub fn set_enabled(&self, enabled: bool) {
         self.store.write().enabled = enabled;
         self.save();
+        self.status_notify.notify_waiters();
         info!("[LAN] LAN storage sharing set to enabled={}", enabled);
     }
 
     pub fn open_temporary_pairing_window(&self, duration_secs: u64) {
         let until = now_ms().saturating_add(duration_secs * 1000);
         *self.open_pairing_until_ms.write() = until;
+        self.status_notify.notify_waiters();
         info!(
             "[LAN] Opened temporary TV pairing window for {} seconds",
             duration_secs
@@ -240,6 +244,7 @@ impl LanSecurityManager {
             guard.paired_devices.clear();
         }
         self.save();
+        self.status_notify.notify_waiters();
         info!("[LAN] Revoked all paired LAN TV devices");
     }
 
@@ -501,6 +506,7 @@ impl LanSecurityManager {
             }
         }
         self.save();
+        self.status_notify.notify_waiters();
         info!("[LAN] Bound LAN Engine owner to user_id={}", user_id);
         Ok((user_id, email))
     }
@@ -635,6 +641,7 @@ impl LanSecurityManager {
             *self.open_pairing_until_ms.write() = 0;
         }
         self.save();
+        self.status_notify.notify_waiters();
 
         info!(
             "[LAN] Paired TV device '{}' ({}) successfully",

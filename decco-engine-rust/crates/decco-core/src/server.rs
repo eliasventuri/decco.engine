@@ -9,7 +9,10 @@ use crate::transcode::{
 };
 use axum::{
     body::Body,
-    extract::{ConnectInfo, Path as AxumPath, Query, Request, State},
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        ConnectInfo, Path as AxumPath, Query, Request, State,
+    },
     http::{HeaderMap, Method, StatusCode},
     middleware::{self, Next},
     response::{
@@ -339,8 +342,50 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 #[cfg(feature = "lan-server")]
-async fn handle_lan_status(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.lan_mgr.status_summary())
+async fn handle_lan_status(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_lan_status_ws(socket, state))
+}
+
+#[cfg(feature = "lan-server")]
+async fn handle_lan_status_ws(mut socket: WebSocket, state: AppState) {
+    let mut last_sent = match serde_json::to_string(&state.lan_mgr.status_summary()) {
+        Ok(json) => json,
+        Err(_) => return,
+    };
+
+    if socket.send(Message::Text(last_sent.clone())).await.is_err() {
+        return;
+    }
+
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        let should_check = tokio::select! {
+            _ = state.lan_mgr.status_notify.notified() => true,
+            _ = interval.tick() => true,
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => false,
+                }
+            }
+        };
+
+        if should_check {
+            if let Ok(payload) = serde_json::to_string(&state.lan_mgr.status_summary()) {
+                if payload != last_sent {
+                    if socket.send(Message::Text(payload.clone())).await.is_err() {
+                        break;
+                    }
+                    last_sent = payload;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(feature = "lan-server")]
@@ -590,9 +635,9 @@ pub fn build_lan_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn handle_ping(State(state): State<AppState>) -> impl IntoResponse {
+fn ping_payload(state: &AppState) -> serde_json::Value {
     let port = *state.torrent_mgr.primary_port.read();
-    Json(json!({
+    json!({
         "status": "ok",
         "port": port,
         "version": "2.2",
@@ -600,10 +645,57 @@ async fn handle_ping(State(state): State<AppState>) -> impl IntoResponse {
         "capabilities": {
             "streamSse": true,
             "downloadSse": true,
-            "audioTracks": true
+            "audioTracks": true,
+            "pingWs": true
         },
         "pong": true
-    }))
+    })
+}
+
+async fn handle_ping(
+    ws: Option<WebSocketUpgrade>,
+    State(state): State<AppState>,
+) -> Response {
+    if let Some(ws) = ws {
+        return ws
+            .on_upgrade(move |socket| handle_ping_ws(socket, state))
+            .into_response();
+    }
+    Json(ping_payload(&state)).into_response()
+}
+
+async fn handle_ping_ws(mut socket: WebSocket, state: AppState) {
+    let initial = ping_payload(&state).to_string();
+    if socket.send(Message::Text(initial)).await.is_err() {
+        return;
+    }
+
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Consume the immediate first tick
+    heartbeat.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                if socket.send(Message::Ping(Vec::new())).await.is_err() {
+                    break;
+                }
+            }
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(Message::Text(_))) => {
+                        let reply = ping_payload(&state).to_string();
+                        if socket.send(Message::Text(reply)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
 }
 
 async fn handle_status_check() -> impl IntoResponse {

@@ -47,13 +47,71 @@ fn load_tray_icon() -> Icon {
     Icon::from_rgba(rgba, 16, 16).expect("valid fallback icon")
 }
 
+#[cfg(windows)]
+fn format_epoch_ms(ts_ms: u64) -> String {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+    // Unix epoch (1970-01-01) -> Windows FILETIME epoch (1601-01-01) offset in 100ns ticks
+    let ticks = ts_ms.saturating_mul(10_000).saturating_add(116_444_736_000_000_000);
+    let utc_ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc_st = SYSTEMTIME {
+        wYear: 0,
+        wMonth: 0,
+        wDayOfWeek: 0,
+        wDay: 0,
+        wHour: 0,
+        wMinute: 0,
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    let mut local_st = utc_st;
+    unsafe {
+        if FileTimeToSystemTime(&utc_ft, &mut utc_st) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut local_st) != 0
+        {
+            return format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                local_st.wYear, local_st.wMonth, local_st.wDay, local_st.wHour, local_st.wMinute
+            );
+        }
+    }
+    format!("{} ms", ts_ms)
+}
+
+#[cfg(not(windows))]
+fn format_epoch_ms(ts_ms: u64) -> String {
+    let total_secs = (ts_ms / 1000) as i64;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+
+    // Howard Hinnant's civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    format!("{:04}-{:02}-{:02} {:02}:{:02} UTC", year, m, d, hour, minute)
+}
+
 pub fn create_system_tray(
     updater: &Arc<UpdaterState>,
 ) -> anyhow::Result<(TrayIcon, TrayMenuIds)> {
     let version = &updater.current_version;
     let info = updater.load_update_info();
     let last_updated_label = match info.last_updated {
-        Some(ts) => format!("Last Updated: {} (epoch ms)", ts),
+        Some(ts) => format!("Last Updated: {}", format_epoch_ms(ts)),
         None => "Last Updated: Never".to_string(),
     };
 
