@@ -131,16 +131,27 @@ pub struct MeteredQuery {
 }
 
 fn is_trusted_loopback_origin(origin: &str) -> bool {
-    let lower = origin.trim().to_ascii_lowercase();
-    lower == "https://decco.tv"
-        || lower == "https://www.decco.tv"
-        || lower.ends_with(".decco.tv")
-        || lower.ends_with(".vercel.app")
-        || lower.starts_with("http://localhost:")
-        || lower == "http://localhost"
-        || lower.starts_with("http://127.0.0.1:")
-        || lower == "http://127.0.0.1"
-        || lower.starts_with("chrome-extension://")
+    let trimmed = origin.trim();
+    let parsed = match url::Url::parse(trimmed) {
+        Ok(u) => u,
+        Err(_) => return false,
+    };
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+
+    let scheme = parsed.scheme();
+    let host = match parsed.host_str() {
+        Some(h) => h.to_ascii_lowercase(),
+        None => return false,
+    };
+
+    match scheme {
+        "https" => host == "decco.tv" || host == "www.decco.tv" || host.ends_with(".decco.tv"),
+        "http" => host == "localhost" || host == "127.0.0.1",
+        _ => false,
+    }
 }
 
 /// Middleware for CORS, Private Network Access (PNA), Origin verification, and Loopback IP security
@@ -159,7 +170,13 @@ async fn cors_and_loopback_middleware(
             .into_response();
     }
 
-    if let Some(origin_val) = req.headers().get("origin").and_then(|v| v.to_str().ok()) {
+    let validated_origin: Option<String> = req
+        .headers()
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string());
+
+    if let Some(ref origin_val) = validated_origin {
         if !is_trusted_loopback_origin(origin_val) {
             warn!("[Security] Blocked untrusted browser Origin on loopback: {}", origin_val);
             return (
@@ -174,48 +191,39 @@ async fn cors_and_loopback_middleware(
         .headers()
         .contains_key("access-control-request-private-network");
 
+    let apply_cors_headers = |headers: &mut HeaderMap| {
+        if let Some(ref origin_val) = validated_origin {
+            if let Ok(hv) = origin_val.parse() {
+                headers.insert("Access-Control-Allow-Origin", hv);
+                headers.insert("Vary", "Origin".parse().unwrap());
+            }
+            headers.insert(
+                "Access-Control-Allow-Methods",
+                "GET,POST,PUT,DELETE,OPTIONS".parse().unwrap(),
+            );
+            headers.insert(
+                "Access-Control-Allow-Headers",
+                "Content-Type, Range, Authorization, X-Requested-With, Accept, Cache-Control"
+                    .parse()
+                    .unwrap(),
+            );
+            if is_pna {
+                headers.insert(
+                    "Access-Control-Allow-Private-Network",
+                    "true".parse().unwrap(),
+                );
+            }
+        }
+    };
+
     if req.method() == Method::OPTIONS {
         let mut resp = StatusCode::OK.into_response();
-        let headers = resp.headers_mut();
-        headers.insert("Access-Control-Allow-Origin", "*".parse().unwrap());
-        headers.insert(
-            "Access-Control-Allow-Methods",
-            "GET,POST,PUT,DELETE,OPTIONS".parse().unwrap(),
-        );
-        headers.insert(
-            "Access-Control-Allow-Headers",
-            "Content-Type, Range, Authorization, X-Requested-With, Accept, Cache-Control"
-                .parse()
-                .unwrap(),
-        );
-        if is_pna {
-            headers.insert(
-                "Access-Control-Allow-Private-Network",
-                "true".parse().unwrap(),
-            );
-        }
+        apply_cors_headers(resp.headers_mut());
         return resp;
     }
 
     let mut resp = next.run(req).await;
-    let headers = resp.headers_mut();
-    headers.insert("Access-Control-Allow-Origin", "*".parse().unwrap());
-    headers.insert(
-        "Access-Control-Allow-Methods",
-        "GET,POST,PUT,DELETE,OPTIONS".parse().unwrap(),
-    );
-    headers.insert(
-        "Access-Control-Allow-Headers",
-        "Content-Type, Range, Authorization, X-Requested-With, Accept, Cache-Control"
-            .parse()
-            .unwrap(),
-    );
-    if is_pna {
-        headers.insert(
-            "Access-Control-Allow-Private-Network",
-            "true".parse().unwrap(),
-        );
-    }
+    apply_cors_headers(resp.headers_mut());
     resp
 }
 
@@ -1085,7 +1093,7 @@ async fn handle_proxy(
         .on_proxy_range_request(&clean_hash, start_byte);
 
     #[cfg(feature = "rqbit-backend")]
-    if let Some(torrent_stream) = state.torrent_mgr.open_stream_for_hash(&clean_hash) {
+    if let Some(torrent_stream) = state.torrent_mgr.open_stream_for_hash(&clean_hash).await {
         let content_type = get_video_content_type(&vf.name);
         return serve_reader_with_range(torrent_stream, vf.length, content_type, &headers).await;
     }
@@ -2176,6 +2184,25 @@ mod tests {
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn trusted_loopback_origin_rejects_vercel_http_decco_and_arbitrary_origins() {
+        assert!(is_trusted_loopback_origin("https://decco.tv"));
+        assert!(is_trusted_loopback_origin("https://www.decco.tv"));
+        assert!(is_trusted_loopback_origin("https://app.decco.tv"));
+        assert!(is_trusted_loopback_origin("http://localhost"));
+        assert!(is_trusted_loopback_origin("http://localhost:3000"));
+        assert!(is_trusted_loopback_origin("http://127.0.0.1:3000"));
+
+        assert!(!is_trusted_loopback_origin("https://evil.vercel.app"));
+        assert!(!is_trusted_loopback_origin("https://decco.vercel.app"));
+        assert!(!is_trusted_loopback_origin("http://decco.tv"));
+        assert!(!is_trusted_loopback_origin("http://www.decco.tv"));
+        assert!(!is_trusted_loopback_origin("https://evil-decco.tv"));
+        assert!(!is_trusted_loopback_origin("https://evil.com"));
+        assert!(!is_trusted_loopback_origin("chrome-extension://abcdefghijklmnop"));
+        assert!(!is_trusted_loopback_origin("https://user:pass@decco.tv"));
     }
 }
 

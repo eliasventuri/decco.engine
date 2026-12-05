@@ -103,8 +103,17 @@ $LatestYmlContent = @(
 ) -join "`n"
 [System.IO.File]::WriteAllText($LatestYmlOut, "$LatestYmlContent`n")
 
+$Sha256Hex = (Get-FileHash -Path $SetupOut -Algorithm SHA256).Hash.ToLowerInvariant()
+$Sha256SumsOut = Join-Path $ReleaseDir "SHA256SUMS.txt"
+$Sha256SumsContent = @(
+    "$Sha256Hex  $SetupFileName",
+    "$Sha256Hex  $(Split-Path $LatestOut -Leaf)"
+) -join "`n"
+[System.IO.File]::WriteAllText($Sha256SumsOut, "$Sha256SumsContent`n")
+
 Write-Host "[Decco] Installer ready (v$Version):"
 Write-Host "  - $SetupOut"
 Write-Host "  - $LatestOut"
 Write-Host "  - $LatestYmlOut"
+Write-Host "  - $Sha256SumsOut"
 Write-Host "  - Silent test: `"$SetupOut`" /S"

@@ -31,6 +31,26 @@ pub const STALLED_TIMEOUT_MS: u64 = 45000;
 /// Critical head & sliding readahead target size (24 MB)
 pub const READAHEAD_WINDOW_BYTES: u64 = 24 * 1024 * 1024;
 
+/// Default peer connection limits per torrent (TV low-memory mode vs Desktop/Mobile)
+pub const PEER_LIMIT_TV: usize = 35;
+pub const PEER_LIMIT_DEFAULT: usize = 90;
+
+/// Per-peer outstanding chunk request window (smaller = faster seek reaction & lower RAM)
+pub const MAX_REQUEST_WINDOW_TV: usize = 24;
+pub const MAX_REQUEST_WINDOW_DEFAULT: usize = 48;
+
+/// Bandwidth cap applied automatically to uploads when network metered mode is enabled
+/// (download remains uncapped so 5G/hotspot streaming does not suffer artificial buffering)
+pub const METERED_UPLOAD_LIMIT_BPS: u32 = 64 * 1024; // 64 KB/s
+
+/// Preferred P2P listen port (stable across restarts to avoid orphan UPnP mappings)
+pub const DEFAULT_TORRENT_LISTEN_PORT: u16 = 4240;
+
+/// BlockingSpawner concurrency headroom so multiple FileStreams (/proxy + concurrent_puller)
+/// never starve disk writes or new seeks on low-core devices (e.g. 4-core Android TV)
+pub const RUNTIME_WORKER_THREADS_TV: usize = 8;
+pub const RUNTIME_WORKER_THREADS_DEFAULT: usize = 16;
+
 /// High-availability public BitTorrent trackers (synced with Decco Engine 2026)
 pub const TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",

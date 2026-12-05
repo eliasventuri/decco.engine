@@ -1,7 +1,7 @@
 ; Decco Engine (Rust) - NSIS Always-Silent Installer
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.0.7"
+  !define APP_VERSION "2.0.9"
 !endif
 
 !ifndef EXE_PATH

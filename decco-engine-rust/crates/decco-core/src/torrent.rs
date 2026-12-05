@@ -1,7 +1,9 @@
 use crate::cache::CacheManager;
 use crate::config::{
     build_episode_pattern, build_magnet_uri, is_sample_video, is_video_file, EngineConfig,
-    READAHEAD_WINDOW_BYTES, TRACKERS,
+    DEFAULT_TORRENT_LISTEN_PORT, MAX_REQUEST_WINDOW_DEFAULT, MAX_REQUEST_WINDOW_TV,
+    METERED_UPLOAD_LIMIT_BPS, PEER_LIMIT_DEFAULT, PEER_LIMIT_TV, READAHEAD_WINDOW_BYTES,
+    RUNTIME_WORKER_THREADS_DEFAULT, RUNTIME_WORKER_THREADS_TV, TRACKERS,
 };
 use crate::transcode::{probe_media_url, EmbeddedAudioTrack, EmbeddedSubtitle};
 use parking_lot::RwLock;
@@ -512,36 +514,116 @@ impl TorrentEngineManager {
     }
 
     #[cfg(feature = "rqbit-backend")]
+    fn ratelimits_for_metered(metered: bool) -> librqbit::limits::LimitsConfig {
+        if metered {
+            librqbit::limits::LimitsConfig {
+                download_bps: None,
+                upload_bps: std::num::NonZeroU32::new(METERED_UPLOAD_LIMIT_BPS),
+            }
+        } else {
+            librqbit::limits::LimitsConfig::default()
+        }
+    }
+
+    #[cfg(feature = "rqbit-backend")]
+    fn build_session_options(
+        dir: &Path,
+        is_tv_mode: bool,
+        is_metered: bool,
+        ipv4_fallback: bool,
+    ) -> librqbit::SessionOptions {
+        let peer_limit = if is_tv_mode {
+            PEER_LIMIT_TV
+        } else {
+            PEER_LIMIT_DEFAULT
+        };
+        let max_request_window = if is_tv_mode {
+            MAX_REQUEST_WINDOW_TV
+        } else {
+            MAX_REQUEST_WINDOW_DEFAULT
+        };
+        let worker_threads = if is_tv_mode {
+            RUNTIME_WORKER_THREADS_TV
+        } else {
+            RUNTIME_WORKER_THREADS_DEFAULT
+        };
+
+        let mut opts = librqbit::SessionOptions::default();
+        opts.dht = Some(librqbit::DhtSessionConfig {
+            persistence: Some(librqbit::dht::DhtPersistenceConfig {
+                config_filename: Some(dir.join("dht.json")),
+                dump_interval: Some(Duration::from_secs(60)),
+            }),
+            ..Default::default()
+        });
+        opts.fastresume = true;
+        opts.persistence = None;
+        opts.ipv4_only = ipv4_fallback;
+        opts.listen = Some(librqbit::ListenerOptions {
+            mode: librqbit::ListenerMode::TcpOnly,
+            listen_addr: if ipv4_fallback {
+                std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
+            } else {
+                std::net::SocketAddr::from((
+                    std::net::Ipv6Addr::UNSPECIFIED,
+                    DEFAULT_TORRENT_LISTEN_PORT,
+                ))
+            },
+            enable_upnp_port_forwarding: true,
+            ipv4_only: ipv4_fallback,
+            ..Default::default()
+        });
+        opts.concurrent_init_limit = Some(if is_tv_mode { 2 } else { 4 });
+        opts.runtime_worker_threads = Some(worker_threads);
+        opts.peer_limit = Some(peer_limit);
+        opts.ratelimits = Self::ratelimits_for_metered(is_metered);
+        opts.client_name_and_version = Some(format!("Decco {}", env!("CARGO_PKG_VERSION")));
+        opts.trackers = TRACKERS
+            .iter()
+            .filter_map(|t| url::Url::parse(t).ok())
+            .collect();
+        opts.connect = Some(librqbit::ConnectionOptions {
+            enable_tcp: true,
+            proxy_url: None,
+            peer_opts: Some(librqbit::PeerConnectionOptions {
+                connect_timeout: Some(Duration::from_secs(4)),
+                read_write_timeout: Some(Duration::from_secs(10)),
+                max_request_window: Some(max_request_window),
+                ..Default::default()
+            }),
+        });
+        opts
+    }
+
+    #[cfg(feature = "rqbit-backend")]
     pub async fn get_or_init_session(&self) -> anyhow::Result<Arc<librqbit::Session>> {
         let dir = self.config.streaming_cache_dir.clone();
         let is_tv_mode = self.config.is_tv_mode;
+        let is_metered = *self.is_metered.read();
         self.rqbit_session
             .get_or_try_init(|| async move {
-                info!("[DHT] Initializing BitTorrent session (persistent DHT, deferred RAM writes, global trackers, UPnP)...");
-                let mut opts = librqbit::SessionOptions::default();
-                opts.disable_dht = false;
-                opts.disable_dht_persistence = false;
-                opts.dht_config = Some(librqbit::dht::PersistentDhtConfig {
-                    config_filename: Some(dir.join("dht.json")),
-                    dump_interval: Some(Duration::from_secs(60)),
-                });
-                opts.fastresume = false;
-                opts.persistence = None;
-                opts.listen_port_range = Some(4240..4260);
-                opts.enable_upnp_port_forwarding = true;
-                opts.defer_writes_up_to = None;
-                opts.concurrent_init_limit = Some(if is_tv_mode { 2 } else { 4 });
-                opts.trackers = TRACKERS
-                    .iter()
-                    .filter_map(|t| url::Url::parse(t).ok())
-                    .collect();
-                opts.peer_opts = Some(librqbit::PeerConnectionOptions {
-                    connect_timeout: Some(Duration::from_secs(4)),
-                    read_write_timeout: Some(Duration::from_secs(10)),
-                    ..Default::default()
-                });
-                let session = librqbit::Session::new_with_opts(dir, opts).await?;
-                Ok(session)
+                info!(
+                    "[DHT] Initializing BitTorrent session (librqbit 9.x, persistent DHT, peer_limit={}, req_window={}, workers={}, metered={}, port={}, UPnP)...",
+                    if is_tv_mode { PEER_LIMIT_TV } else { PEER_LIMIT_DEFAULT },
+                    if is_tv_mode { MAX_REQUEST_WINDOW_TV } else { MAX_REQUEST_WINDOW_DEFAULT },
+                    if is_tv_mode { RUNTIME_WORKER_THREADS_TV } else { RUNTIME_WORKER_THREADS_DEFAULT },
+                    is_metered,
+                    DEFAULT_TORRENT_LISTEN_PORT
+                );
+                let opts = Self::build_session_options(&dir, is_tv_mode, is_metered, false);
+                match librqbit::Session::new_with_opts(dir.clone(), opts).await {
+                    Ok(session) => Ok(session),
+                    Err(primary_err) => {
+                        tracing::warn!(
+                            "[DHT] Dual-stack bind on port {} failed ({}); retrying with IPv4 ephemeral port...",
+                            DEFAULT_TORRENT_LISTEN_PORT,
+                            primary_err
+                        );
+                        let fallback_opts =
+                            Self::build_session_options(&dir, is_tv_mode, is_metered, true);
+                        librqbit::Session::new_with_opts(dir, fallback_opts).await
+                    }
+                }
             })
             .await
             .cloned()
@@ -556,7 +638,21 @@ impl TorrentEngineManager {
 
     pub fn set_metered_mode(&self, metered: bool) {
         *self.is_metered.write() = metered;
-        info!("[Engine] Network metered mode set to: {}", metered);
+        #[cfg(feature = "rqbit-backend")]
+        if let Some(session) = self.rqbit_session.get() {
+            let limits = Self::ratelimits_for_metered(metered);
+            session.ratelimits.set_download_bps(limits.download_bps);
+            session.ratelimits.set_upload_bps(limits.upload_bps);
+        }
+        info!(
+            "[Engine] Network metered mode set to: {} (ratelimits={})",
+            metered,
+            if metered {
+                "unlimited down, 64KB/s up"
+            } else {
+                "unlimited"
+            }
+        );
     }
 
     pub fn get_status(&self, hash: &str) -> EngineStatusResponse {
@@ -819,7 +915,7 @@ impl TorrentEngineManager {
                                         if is_streaming_mode {
                                             use tokio::io::{AsyncReadExt, AsyncSeekExt};
                                             let preload_fut = async {
-                                                let Ok(mut stream) = handle.stream(target_idx) else {
+                                                let Ok(mut stream) = handle.stream(target_idx).await else {
                                                     return;
                                                 };
                                                 let mut buf = vec![0u8; 64 * 1024];
@@ -946,24 +1042,21 @@ impl TorrentEngineManager {
                             Ok(librqbit::AddTorrentResponse::ListOnly(list_res)) => {
                                 let mut preview_files = Vec::new();
                                 let mut offset = 0u64;
-                                if let Ok(iter) = list_res.info.iter_file_details() {
-                                    for (idx, fd) in iter.enumerate() {
-                                        if let Ok(rel) = fd.filename.to_pathbuf() {
-                                            let name = rel
-                                                .file_name()
-                                                .and_then(|n| n.to_str())
-                                                .unwrap_or("video.mp4")
-                                                .to_string();
-                                            preview_files.push(TorrentFileInfo {
-                                                index: idx,
-                                                name,
-                                                path: save_dir_for_task.join(&rel),
-                                                length: fd.len,
-                                                offset,
-                                            });
-                                        }
-                                        offset += fd.len;
-                                    }
+                                for (idx, fd) in list_res.info.iter_file_details().enumerate() {
+                                    let rel = fd.filename.to_pathbuf();
+                                    let name = rel
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("video.mp4")
+                                        .to_string();
+                                    preview_files.push(TorrentFileInfo {
+                                        index: idx,
+                                        name,
+                                        path: save_dir_for_task.join(&rel),
+                                        length: fd.len,
+                                        offset,
+                                    });
+                                    offset += fd.len;
                                 }
                                 let only = select_target_video_file(
                                     &preview_files,
@@ -1102,7 +1195,7 @@ impl TorrentEngineManager {
                                         tokio::spawn(async move {
                                             use tokio::io::{AsyncReadExt, AsyncSeekExt};
                                             let preload_fut = async {
-                                                let Ok(mut stream) = handle_preload.stream(file_index) else {
+                                                let Ok(mut stream) = handle_preload.stream(file_index).await else {
                                                     return;
                                                 };
                                                 let mut buf = vec![0u8; 64 * 1024];
@@ -1184,7 +1277,7 @@ impl TorrentEngineManager {
                                             Some(live) => {
                                                 let spd = (live.download_speed.mbps * 1024.0 * 1024.0)
                                                     as u64;
-                                                let prs = live.snapshot.peer_stats.live;
+                                                let prs = live.snapshot.peer_stats.live as usize;
                                                 let prog = if stats.total_bytes > 0 {
                                                     stats.progress_bytes as f64
                                                         / stats.total_bytes as f64
@@ -1287,18 +1380,18 @@ impl TorrentEngineManager {
     }
 
     #[cfg(feature = "rqbit-backend")]
-    pub fn open_stream_for_file_idx(
+    pub async fn open_stream_for_file_idx(
         &self,
         hash: &str,
         file_idx: usize,
     ) -> Option<impl tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin + Send + 'static> {
         let clean_hash = hash.trim().to_ascii_lowercase();
         let handle = self.rqbit_handles.read().get(&clean_hash)?.clone();
-        handle.stream(file_idx).ok()
+        handle.stream(file_idx).await.ok()
     }
 
     #[cfg(feature = "rqbit-backend")]
-    pub fn open_stream_for_hash(
+    pub async fn open_stream_for_hash(
         &self,
         hash: &str,
     ) -> Option<impl tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin + Send + 'static> {
@@ -1312,7 +1405,7 @@ impl TorrentEngineManager {
             eng.video_file.as_ref()?.index
         };
         let handle = self.rqbit_handles.read().get(&clean_hash)?.clone();
-        handle.stream(file_idx).ok()
+        handle.stream(file_idx).await.ok()
     }
 
     pub fn pause_engine(self: &Arc<Self>, hash: &str) {
@@ -1636,6 +1729,21 @@ mod tests {
         assert_eq!(start, 2);
         assert!((2..=8).contains(&width));
         assert!(compute_critical_piece_window(&f, 0, 0).is_none());
+    }
+
+    #[cfg(feature = "rqbit-backend")]
+    #[test]
+    fn ratelimits_for_metered_toggles_caps() {
+        let unmetered = TorrentEngineManager::ratelimits_for_metered(false);
+        assert!(unmetered.download_bps.is_none());
+        assert!(unmetered.upload_bps.is_none());
+
+        let metered = TorrentEngineManager::ratelimits_for_metered(true);
+        assert!(metered.download_bps.is_none());
+        assert_eq!(
+            metered.upload_bps.map(|v| v.get()),
+            Some(METERED_UPLOAD_LIMIT_BPS)
+        );
     }
 }
 

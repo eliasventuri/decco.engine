@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.7"
+version = "2.0.9"
 edition = "2021"
 authors = ["Decco Team"]
 license = "MIT"
@@ -30,7 +30,7 @@ bytes = "1.7"
 parking_lot = "0.12"
 anyhow = "1.0"
 thiserror = "1.0"
-librqbit = { version = "8.1", default-features = false, features = ["rust-tls"] }
+librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
 sysinfo = "0.32"
 dirs = "5.0"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }

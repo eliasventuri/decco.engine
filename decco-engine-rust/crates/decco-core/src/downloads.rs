@@ -104,7 +104,6 @@ pub struct DownloadsPayload {
 pub struct ActiveDownloadTask {
     pub meta: DownloadItemMeta,
     pub poll_handle: Option<JoinHandle<()>>,
-    pub stalled_handle: Option<JoinHandle<()>>,
 }
 
 pub struct DownloadsManager {
@@ -299,7 +298,7 @@ impl DownloadsManager {
                                 }
                             }
                             item.peers = eng.peers;
-                            if item.speed > 0 || item.peers > 0 || item.progress > 0.0 {
+                            if item.speed > 0 {
                                 item.is_stalled = false;
                             }
                         }
@@ -517,31 +516,72 @@ impl DownloadsManager {
         scan_and_clean(download_dir, &wanted_files);
     }
 
+    #[inline]
+    fn is_active_status(status: &str) -> bool {
+        status == "downloading" || status == "loading"
+    }
+
+    /// Stalled items remain alive to recover if peers appear, but do NOT occupy a concurrency slot
+    /// so the queue immediately advances to the next healthy download.
+    #[inline]
+    fn counts_against_concurrency(meta: &DownloadItemMeta) -> bool {
+        Self::is_active_status(&meta.status) && !meta.is_stalled
+    }
+
+    #[inline]
+    fn queue_sort_key(d: &DownloadItemMeta) -> (u64, u64, u32, u32) {
+        (
+            d.queue_position.unwrap_or(u64::MAX),
+            d.started_at,
+            d.season,
+            d.episode,
+        )
+    }
+
+    fn next_queue_position(db: &DownloadsDatabase) -> u64 {
+        db.downloads
+            .values()
+            .filter_map(|d| d.queue_position)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
     /// Starts queued downloads up to `settings.max_concurrent` (at most 1 active episode per torrent pack
     /// so each episode gets 100% of the pack's swarm bandwidth without stalling sibling episodes).
+    /// Stalled downloads do not count against `max_concurrent`, so healthy queued items proceed immediately.
     pub fn pump_download_queue(self: &Arc<Self>) {
         let queued_items = {
             let db_guard = self.db.read();
             let active_guard = self.active_downloads.read();
             let max_c = db_guard.settings.max_concurrent;
+            let max_total_active = if max_c == 0 {
+                usize::MAX
+            } else {
+                (max_c.saturating_mul(4)).max(8)
+            };
 
             let mut active_hashes: HashSet<String> = HashSet::new();
             let mut currently_downloading = 0usize;
             for dl in active_guard.values() {
-                if dl.meta.status == "downloading" || dl.meta.status == "loading" {
-                    currently_downloading += 1;
+                if Self::is_active_status(&dl.meta.status) {
                     active_hashes.insert(dl.meta.hash.clone());
+                    if Self::counts_against_concurrency(&dl.meta) {
+                        currently_downloading += 1;
+                    }
                 }
             }
 
-            if max_c > 0 && currently_downloading >= max_c {
+            if max_c > 0 && (currently_downloading >= max_c || active_guard.len() >= max_total_active) {
                 return;
             }
 
             let available_slots = if max_c == 0 {
                 999
             } else {
-                max_c.saturating_sub(currently_downloading)
+                max_c
+                    .saturating_sub(currently_downloading)
+                    .min(max_total_active.saturating_sub(active_guard.len()))
             };
 
             let mut queued: Vec<DownloadItemMeta> = db_guard
@@ -551,13 +591,7 @@ impl DownloadsManager {
                 .cloned()
                 .collect();
 
-            queued.sort_by_key(|d| {
-                (
-                    d.queue_position.unwrap_or(d.started_at),
-                    d.season,
-                    d.episode,
-                )
-            });
+            queued.sort_by_key(Self::queue_sort_key);
 
             let mut selected = Vec::new();
             for item in queued {
@@ -586,6 +620,121 @@ impl DownloadsManager {
                 true,
             );
         }
+    }
+
+    /// Reconciles active downloads against the strict queue order and `settings.max_concurrent`.
+    /// Used after user-initiated queue reordering or lowering `max_concurrent` so higher-priority
+    /// queued items immediately preempt lower-priority active items without losing progress.
+    pub fn reconcile_queue(self: &Arc<Self>) {
+        let (to_demote_ids, to_start_items) = {
+            let db_guard = self.db.read();
+            let active_guard = self.active_downloads.read();
+            let max_c = db_guard.settings.max_concurrent;
+
+            if max_c == 0 {
+                drop(active_guard);
+                drop(db_guard);
+                self.pump_download_queue();
+                return;
+            }
+
+            let max_total_active = (max_c.saturating_mul(4)).max(8);
+
+            // Hashes held by stalled active items (cannot run a sibling episode on the same dead pack)
+            let mut stalled_hashes: HashSet<String> = HashSet::new();
+            let mut stalled_count = 0usize;
+            let mut candidates: Vec<(DownloadItemMeta, bool)> = Vec::new();
+
+            for dl in active_guard.values() {
+                if Self::is_active_status(&dl.meta.status) {
+                    if dl.meta.is_stalled {
+                        stalled_hashes.insert(dl.meta.hash.clone());
+                        stalled_count += 1;
+                    } else {
+                        candidates.push((dl.meta.clone(), true));
+                    }
+                }
+            }
+
+            for item in db_guard.downloads.values() {
+                if item.status == "queued" && !active_guard.contains_key(&item.id) {
+                    candidates.push((item.clone(), false));
+                }
+            }
+
+            candidates.sort_by_key(|(d, _)| Self::queue_sort_key(d));
+
+            let target_slots = max_c.min(max_total_active.saturating_sub(stalled_count));
+            let mut desired_ids: HashSet<String> = HashSet::new();
+            let mut chosen_hashes: HashSet<String> = stalled_hashes;
+            let mut to_start: Vec<DownloadItemMeta> = Vec::new();
+
+            for (item, is_currently_active) in &candidates {
+                if desired_ids.len() >= target_slots {
+                    break;
+                }
+                if chosen_hashes.contains(&item.hash) {
+                    continue;
+                }
+                chosen_hashes.insert(item.hash.clone());
+                desired_ids.insert(item.id.clone());
+                if !is_currently_active {
+                    to_start.push(item.clone());
+                }
+            }
+
+            let to_demote: Vec<String> = candidates
+                .into_iter()
+                .filter(|(item, is_active)| *is_active && !desired_ids.contains(&item.id))
+                .map(|(item, _)| item.id)
+                .collect();
+
+            (to_demote, to_start)
+        };
+
+        let mut demoted_hashes: Vec<String> = Vec::new();
+        for dl_id in to_demote_ids {
+            let removed = self.active_downloads.write().remove(&dl_id);
+            if let Some(mut active) = removed {
+                if let Some(h) = active.poll_handle.take() {
+                    h.abort();
+                }
+                info!(
+                    "[Queue] Demoting lower-priority download back to queued: {} ({})",
+                    active.meta.title, dl_id
+                );
+                active.meta.status = "queued".to_string();
+                active.meta.speed = 0;
+                active.meta.eta = None;
+                active.meta.is_stalled = false;
+                demoted_hashes.push(active.meta.hash.clone());
+                self.db.write().downloads.insert(dl_id, active.meta);
+            }
+        }
+
+        for item in to_start_items {
+            info!(
+                "[Queue] Promoting higher-priority item to active: {} ({})",
+                item.title, item.id
+            );
+            self.start_download(
+                &item.hash,
+                &item.title,
+                &item.imdb_id,
+                item.season,
+                item.episode,
+                item.file_idx,
+                true,
+            );
+        }
+
+        // Release/update engines AFTER starting promoted items so shared pack swarms stay warm
+        for hash in demoted_hashes {
+            self.release_or_update_hash_engine(&hash);
+        }
+
+        self.save_downloads_meta_async();
+        self.broadcast_download_events();
     }
 
     /// Starts or queues a download, migrating cached streaming files if the user was already watching the stream
@@ -654,16 +803,16 @@ impl DownloadsManager {
         // same pack simultaneously starves the second episode at 0 KB/s. Auto-queue sibling episodes
         // of the same pack so they download back-to-back at 100% speed on the shared swarm.
         if !bypass_queue {
-            let (max_concurrent, currently_downloading, same_hash_busy, existing_entry) = {
+            let (max_concurrent, currently_downloading, active_total, same_hash_busy, existing_entry, next_pos) = {
                 let db_guard = self.db.read();
                 let active_guard = self.active_downloads.read();
                 let mut count = 0usize;
                 let mut same_hash = false;
                 for (k, dl) in active_guard.iter() {
-                    if *k != download_id
-                        && (dl.meta.status == "downloading" || dl.meta.status == "loading")
-                    {
-                        count += 1;
+                    if *k != download_id && Self::is_active_status(&dl.meta.status) {
+                        if Self::counts_against_concurrency(&dl.meta) {
+                            count += 1;
+                        }
                         if dl.meta.hash == clean_hash {
                             same_hash = true;
                         }
@@ -672,12 +821,24 @@ impl DownloadsManager {
                 (
                     db_guard.settings.max_concurrent,
                     count,
+                    active_guard.len(),
                     same_hash,
                     db_guard.downloads.get(&download_id).cloned(),
+                    Self::next_queue_position(&db_guard),
                 )
             };
 
-            if same_hash_busy || (max_concurrent > 0 && currently_downloading >= max_concurrent) {
+            let max_total_active = if max_concurrent == 0 {
+                usize::MAX
+            } else {
+                (max_concurrent.saturating_mul(4)).max(8)
+            };
+
+            if same_hash_busy
+                || (max_concurrent > 0
+                    && (currently_downloading >= max_concurrent
+                        || active_total >= max_total_active))
+            {
                 if same_hash_busy {
                     info!(
                         "[Downloads] Another episode from pack {} is active. Queueing {} S{:02}E{:02} for sequential download.",
@@ -698,6 +859,10 @@ impl DownloadsManager {
                         .map(|e| e.poster.clone())
                         .unwrap_or_default()
                 };
+                let preserved_pos = existing_entry
+                    .as_ref()
+                    .and_then(|e| e.queue_position)
+                    .unwrap_or(next_pos);
                 let meta = DownloadItemMeta {
                     id: download_id.clone(),
                     hash: clean_hash,
@@ -727,11 +892,14 @@ impl DownloadsManager {
                     peers: 0,
                     eta: None,
                     is_stalled: false,
-                    downloaded_bytes: 0,
+                    downloaded_bytes: existing_entry
+                        .as_ref()
+                        .map(|e| e.downloaded_bytes)
+                        .unwrap_or(0),
                     auto_paused_for_stream: false,
                     started_at: existing_entry.as_ref().map(|e| e.started_at).unwrap_or(now),
                     completed_at: None,
-                    queue_position: Some(now),
+                    queue_position: Some(preserved_pos),
                     duration: existing_entry.as_ref().and_then(|e| e.duration),
                     last_error: None,
                 };
@@ -764,7 +932,13 @@ impl DownloadsManager {
             );
         }
 
-        let existing_meta = self.db.read().downloads.get(&download_id).cloned();
+        let (existing_meta, fallback_queue_pos) = {
+            let db_guard = self.db.read();
+            (
+                db_guard.downloads.get(&download_id).cloned(),
+                Self::next_queue_position(&db_guard),
+            )
+        };
         if let Some(ref existing) = existing_meta {
             if existing.status == "completed" {
                 if find_exact_video_file(
@@ -790,13 +964,24 @@ impl DownloadsManager {
         };
 
         let now = now_ms();
+        let preserved_queue_pos = existing_meta
+            .as_ref()
+            .and_then(|m| m.queue_position)
+            .unwrap_or(fallback_queue_pos);
+        let initial_downloaded_bytes = existing_meta
+            .as_ref()
+            .map(|m| m.downloaded_bytes)
+            .unwrap_or(0);
         let meta = DownloadItemMeta {
             id: download_id.clone(),
             hash: clean_hash.clone(),
             title: if !title.is_empty() {
                 title.to_string()
             } else {
-                "Unknown".to_string()
+                existing_meta
+                    .as_ref()
+                    .map(|m| m.title.clone())
+                    .unwrap_or_else(|| "Unknown".to_string())
             },
             imdb_id: imdb_id.to_string(),
             poster: resolved_poster,
@@ -815,16 +1000,20 @@ impl DownloadsManager {
             } else {
                 "loading".to_string()
             },
-            progress: if is_already_completed { 1.0 } else { 0.0 },
+            progress: if is_already_completed {
+                1.0
+            } else {
+                existing_meta.as_ref().map(|m| m.progress).unwrap_or(0.0)
+            },
             speed: 0,
             peers: 0,
             eta: None,
             is_stalled: false,
-            downloaded_bytes: 0,
+            downloaded_bytes: initial_downloaded_bytes,
             auto_paused_for_stream: false,
             started_at: existing_meta.as_ref().map(|m| m.started_at).unwrap_or(now),
             completed_at: existing_meta.as_ref().and_then(|m| m.completed_at),
-            queue_position: None,
+            queue_position: Some(preserved_queue_pos),
             duration: existing_meta.as_ref().and_then(|m| m.duration),
             last_error: None,
         };
@@ -836,36 +1025,11 @@ impl DownloadsManager {
             ActiveDownloadTask {
                 meta: meta.clone(),
                 poll_handle: None,
-                stalled_handle: None,
             },
         );
         self.broadcast_download_events();
 
-        // Stalled detection timer (45s)
-        let dl_mgr_stalled = Arc::clone(self);
-        let dl_id_stalled = download_id.clone();
-        let stalled_handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(STALLED_TIMEOUT_MS)).await;
-            let mut broadcast = false;
-            {
-                let mut guard = dl_mgr_stalled.active_downloads.write();
-                if let Some(active) = guard.get_mut(&dl_id_stalled) {
-                    if (active.meta.status == "downloading" || active.meta.status == "loading")
-                        && active.meta.speed == 0
-                        && active.meta.peers == 0
-                        && active.meta.progress == 0.0
-                    {
-                        active.meta.is_stalled = true;
-                        broadcast = true;
-                    }
-                }
-            }
-            if broadcast {
-                dl_mgr_stalled.broadcast_download_events();
-            }
-        });
-
-        // Background download execution & 1s progress polling loop
+        // Background download execution & 1s progress polling loop (with continuous stall detection)
         let dl_mgr = Arc::clone(self);
         let dl_id_poll = download_id.clone();
         let hash_poll = clean_hash.clone();
@@ -928,6 +1092,8 @@ impl DownloadsManager {
             let mut speed_samples: std::collections::VecDeque<(std::time::Instant, u64)> =
                 std::collections::VecDeque::with_capacity(8);
             let mut concurrent_puller = AbortOnDrop(None);
+            let mut last_progress_at = std::time::Instant::now();
+            let mut last_downloaded_bytes = initial_downloaded_bytes;
 
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -940,6 +1106,21 @@ impl DownloadsManager {
                     .cloned();
 
                 let Some(eng) = stream_state else {
+                    let removed = dl_mgr.active_downloads.write().remove(&dl_id_poll);
+                    if let Some(mut active) = removed {
+                        warn!(
+                            "[Downloads] Torrent engine disappeared for {} ({}), marking error and pumping queue",
+                            active.meta.title, dl_id_poll
+                        );
+                        active.meta.status = "error".to_string();
+                        active.meta.speed = 0;
+                        active.meta.eta = None;
+                        active.meta.is_stalled = false;
+                        active.meta.last_error = Some("Torrent engine unavailable".to_string());
+                        dl_mgr.persist_download_meta_async(&dl_id_poll, &active.meta);
+                        dl_mgr.broadcast_download_events();
+                        dl_mgr.pump_download_queue();
+                    }
                     break;
                 };
 
@@ -982,6 +1163,7 @@ impl DownloadsManager {
                 }
 
                 let mut completed_now = false;
+                let mut became_stalled_now = false;
                 let mut completed_file_name: Option<String> = None;
                 let mut updated_meta: Option<DownloadItemMeta> = None;
                 let mut need_sync_files = false;
@@ -1067,9 +1249,17 @@ impl DownloadsManager {
                         };
                     }
 
-                    if active.meta.speed > 0 || active.meta.peers > 0 || active.meta.progress > 0.0
+                    if active.meta.speed > 0 || active.meta.downloaded_bytes > last_downloaded_bytes
                     {
+                        last_downloaded_bytes = active.meta.downloaded_bytes;
+                        last_progress_at = std::time::Instant::now();
                         active.meta.is_stalled = false;
+                    } else if !active.meta.is_stalled
+                        && Self::is_active_status(&active.meta.status)
+                        && last_progress_at.elapsed() >= Duration::from_millis(STALLED_TIMEOUT_MS)
+                    {
+                        active.meta.is_stalled = true;
+                        became_stalled_now = true;
                     }
 
                     if active.meta.speed > 0
@@ -1115,9 +1305,13 @@ impl DownloadsManager {
                 if !completed_now && active_same_hash_snapshot > 1 {
                     if concurrent_puller.0.is_none() {
                         if let Some(ref vf) = target_vf {
-                            if let Some(mut stream) = dl_mgr
-                                .torrent_mgr
-                                .open_stream_for_file_idx(&hash_poll, vf.index)
+                            if let Ok(Some(mut stream)) = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                dl_mgr
+                                    .torrent_mgr
+                                    .open_stream_for_file_idx(&hash_poll, vf.index),
+                            )
+                            .await
                             {
                                 info!(
                                     "[Downloads] Activating concurrent piece puller for {} (file_idx={})",
@@ -1172,6 +1366,15 @@ impl DownloadsManager {
                     dl_mgr.broadcast_download_events();
                     dl_mgr.pump_download_queue();
                     break;
+                } else if became_stalled_now {
+                    info!(
+                        "[Downloads] Item stalled (0 B/s for {}s): {} ({}). Advancing queue.",
+                        STALLED_TIMEOUT_MS / 1000,
+                        title_poll,
+                        dl_id_poll
+                    );
+                    dl_mgr.broadcast_download_events();
+                    dl_mgr.pump_download_queue();
                 } else {
                     dl_mgr.broadcast_download_events();
                 }
@@ -1180,7 +1383,6 @@ impl DownloadsManager {
 
         if let Some(active) = self.active_downloads.write().get_mut(&download_id) {
             active.poll_handle = Some(poll_handle);
-            active.stalled_handle = Some(stalled_handle);
         }
 
         meta
@@ -1272,10 +1474,10 @@ impl DownloadsManager {
             if let Some(h) = active.poll_handle.take() {
                 h.abort();
             }
-            if let Some(h) = active.stalled_handle.take() {
-                h.abort();
-            }
             active.meta.status = "paused".to_string();
+            active.meta.speed = 0;
+            active.meta.eta = None;
+            active.meta.is_stalled = false;
             active.meta.auto_paused_for_stream = false;
             {
                 let mut db_guard = self.db.write();
@@ -1348,9 +1550,6 @@ impl DownloadsManager {
         let removed_active = self.active_downloads.write().remove(&download_id);
         if let Some(mut active) = removed_active {
             if let Some(h) = active.poll_handle.take() {
-                h.abort();
-            }
-            if let Some(h) = active.stalled_handle.take() {
                 h.abort();
             }
             // Start any queued sibling episode from the same pack before deciding whether to destroy the engine
@@ -1432,11 +1631,11 @@ impl DownloadsManager {
                 if let Some(h) = active.poll_handle.take() {
                     h.abort();
                 }
-                if let Some(h) = active.stalled_handle.take() {
-                    h.abort();
-                }
                 self.torrent_mgr.destroy_engine(&active.meta.hash);
                 active.meta.status = "paused".to_string();
+                active.meta.speed = 0;
+                active.meta.eta = None;
+                active.meta.is_stalled = false;
                 active.meta.auto_paused_for_stream = false;
                 self.db.write().downloads.insert(dl_id, active.meta);
                 count += 1;
@@ -1494,11 +1693,11 @@ impl DownloadsManager {
                 if let Some(handle) = active.poll_handle.take() {
                     handle.abort();
                 }
-                if let Some(handle) = active.stalled_handle.take() {
-                    handle.abort();
-                }
                 if active.meta.status == "downloading" || active.meta.status == "loading" {
                     active.meta.status = "queued".to_string();
+                    active.meta.speed = 0;
+                    active.meta.eta = None;
+                    active.meta.is_stalled = false;
                 }
                 self.db.write().downloads.insert(download_id, active.meta);
             }
@@ -1510,15 +1709,16 @@ impl DownloadsManager {
 
     pub fn resume_all_downloads(self: &Arc<Self>) -> usize {
         let mut count = 0usize;
-        let now = now_ms();
         {
             let mut db_guard = self.db.write();
+            let mut next_pos = Self::next_queue_position(&db_guard);
             for item in db_guard.downloads.values_mut() {
                 if item.status == "paused" {
                     item.status = "queued".to_string();
                     item.auto_paused_for_stream = false;
                     if item.queue_position.is_none() {
-                        item.queue_position = Some(now + count as u64);
+                        item.queue_position = Some(next_pos);
+                        next_pos = next_pos.saturating_add(1);
                     }
                     count += 1;
                 }
@@ -1559,14 +1759,14 @@ impl DownloadsManager {
                 }
             }
             // Keep any remaining items after the explicitly ordered ones
-            let mut remaining: Vec<(String, u64, u64)> = db_guard
+            let mut remaining: Vec<(String, (u64, u64, u32, u32))> = db_guard
                 .downloads
                 .iter()
                 .filter(|(k, _)| !assigned.contains(*k))
-                .map(|(k, v)| (k.clone(), v.queue_position.unwrap_or(u64::MAX), v.started_at))
+                .map(|(k, v)| (k.clone(), Self::queue_sort_key(v)))
                 .collect();
-            remaining.sort_by_key(|(_, qp, sa)| (*qp, std::cmp::Reverse(*sa)));
-            for (dl_id, _, _) in remaining {
+            remaining.sort_by_key(|(_, key)| *key);
+            for (dl_id, _) in remaining {
                 if let Some(entry) = db_guard.downloads.get_mut(&dl_id) {
                     entry.queue_position = Some(pos);
                     pos += 1;
@@ -1586,8 +1786,7 @@ impl DownloadsManager {
         }
 
         self.save_downloads_meta_async();
-        self.pump_download_queue();
-        self.broadcast_download_events();
+        self.reconcile_queue();
         updated
     }
 
@@ -1625,8 +1824,7 @@ impl DownloadsManager {
             db_guard.settings.clone()
         };
         self.save_downloads_meta();
-        self.pump_download_queue();
-        self.broadcast_download_events();
+        self.reconcile_queue();
         updated
     }
 
@@ -1696,11 +1894,11 @@ impl DownloadsManager {
                     if let Some(h) = active.poll_handle.take() {
                         h.abort();
                     }
-                    if let Some(h) = active.stalled_handle.take() {
-                        h.abort();
-                    }
                     self.release_or_update_hash_engine(&active.meta.hash);
                     active.meta.status = "paused".to_string();
+                    active.meta.speed = 0;
+                    active.meta.eta = None;
+                    active.meta.is_stalled = false;
                     active.meta.auto_paused_for_stream = true;
                     self.persist_download_meta(&dl_id, &active.meta);
                     paused_any = true;
@@ -1889,6 +2087,151 @@ impl DownloadsManager {
             entry.file_name.as_deref(),
         )?;
         Some((entry, path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::CacheManager;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn make_test_manager(max_concurrent: usize) -> Arc<DownloadsManager> {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("decco_dl_queue_test_{}_{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = EngineConfig::new(dir, false);
+        let cache = Arc::new(CacheManager::new(config.clone()));
+        let torrent_mgr = Arc::new(TorrentEngineManager::new(config.clone(), cache));
+        let dl_mgr = Arc::new(DownloadsManager::new(config, torrent_mgr));
+        dl_mgr.db.write().settings.max_concurrent = max_concurrent;
+        dl_mgr
+    }
+
+    #[tokio::test]
+    async fn stalled_item_does_not_block_next_queued_item() {
+        let mgr = make_test_manager(1);
+
+        // Start item A (takes the 1 concurrency slot)
+        let a = mgr.start_download("aaaa111111111111111111111111111111111111", "Movie A", "tt0001", 0, 0, None, false);
+        assert!(mgr.active_downloads.read().contains_key(&a.id));
+
+        // Start item B -> should be queued because max_concurrent = 1
+        let b = mgr.start_download("bbbb222222222222222222222222222222222222", "Movie B", "tt0002", 0, 0, None, false);
+        assert_eq!(b.status, "queued");
+        assert!(!mgr.active_downloads.read().contains_key(&b.id));
+
+        // Mark item A as stalled and pump queue
+        {
+            let mut active = mgr.active_downloads.write();
+            let task = active.get_mut(&a.id).unwrap();
+            task.meta.status = "downloading".to_string();
+            task.meta.is_stalled = true;
+        }
+        mgr.pump_download_queue();
+
+        // Item B must now be active even though item A is still in active_downloads (stalled)
+        assert!(mgr.active_downloads.read().contains_key(&b.id));
+        assert!(mgr.active_downloads.read().contains_key(&a.id));
+    }
+
+    #[tokio::test]
+    async fn stalled_item_does_not_block_newly_added_download() {
+        let mgr = make_test_manager(1);
+
+        let a = mgr.start_download("aaaa111111111111111111111111111111111111", "Movie A", "tt0001", 0, 0, None, false);
+        {
+            let mut active = mgr.active_downloads.write();
+            let task = active.get_mut(&a.id).unwrap();
+            task.meta.status = "downloading".to_string();
+            task.meta.is_stalled = true;
+        }
+
+        // Adding Movie B should start immediately instead of waiting behind stalled Movie A
+        let b = mgr.start_download("bbbb222222222222222222222222222222222222", "Movie B", "tt0002", 0, 0, None, false);
+        assert_eq!(b.status, "loading");
+        assert!(mgr.active_downloads.read().contains_key(&b.id));
+    }
+
+    #[tokio::test]
+    async fn reorder_preempts_lower_priority_active_download_and_preserves_progress() {
+        let mgr = make_test_manager(1);
+
+        // Series A (2 episodes) + Series B (2 episodes)
+        let a1 = mgr.start_download("aaaa111111111111111111111111111111111111", "Series A", "tt1001", 1, 1, None, false);
+        let a2 = mgr.start_download("aaaa111111111111111111111111111111111111", "Series A", "tt1001", 1, 2, None, false);
+        let b1 = mgr.start_download("bbbb222222222222222222222222222222222222", "Series B", "tt1002", 1, 1, None, false);
+        let b2 = mgr.start_download("bbbb222222222222222222222222222222222222", "Series B", "tt1002", 1, 2, None, false);
+
+        assert!(mgr.active_downloads.read().contains_key(&a1.id));
+        assert_eq!(a2.status, "queued");
+        assert_eq!(b1.status, "queued");
+        assert_eq!(b2.status, "queued");
+
+        // Simulate partial progress on a1
+        {
+            let mut active = mgr.active_downloads.write();
+            let task = active.get_mut(&a1.id).unwrap();
+            task.meta.status = "downloading".to_string();
+            task.meta.progress = 0.42;
+            task.meta.downloaded_bytes = 420_000;
+        }
+
+        // User drags Series B group ahead of Series A group
+        mgr.reorder_downloads(&[b1.id.clone(), b2.id.clone(), a1.id.clone(), a2.id.clone()]);
+
+        // b1 should now be active, a1 demoted to queued with progress preserved
+        assert!(mgr.active_downloads.read().contains_key(&b1.id));
+        assert!(!mgr.active_downloads.read().contains_key(&a1.id));
+        let db = mgr.db.read();
+        let a1_saved = db.downloads.get(&a1.id).unwrap();
+        assert_eq!(a1_saved.status, "queued");
+        assert!((a1_saved.progress - 0.42).abs() < 1e-6);
+        assert_eq!(a1_saved.downloaded_bytes, 420_000);
+        assert_eq!(db.downloads.get(&b1.id).unwrap().queue_position, Some(1));
+        assert_eq!(db.downloads.get(&b2.id).unwrap().queue_position, Some(2));
+        assert_eq!(a1_saved.queue_position, Some(3));
+        assert_eq!(db.downloads.get(&a2.id).unwrap().queue_position, Some(4));
+    }
+
+    #[tokio::test]
+    async fn lowering_max_concurrent_demotes_excess_active_downloads() {
+        let mgr = make_test_manager(2);
+
+        let a = mgr.start_download("aaaa111111111111111111111111111111111111", "Movie A", "tt0001", 0, 0, None, false);
+        let b = mgr.start_download("bbbb222222222222222222222222222222222222", "Movie B", "tt0002", 0, 0, None, false);
+
+        assert!(mgr.active_downloads.read().contains_key(&a.id));
+        assert!(mgr.active_downloads.read().contains_key(&b.id));
+
+        // Lower max_concurrent to 1
+        mgr.update_settings(Some(1), None);
+
+        assert!(mgr.active_downloads.read().contains_key(&a.id));
+        assert!(!mgr.active_downloads.read().contains_key(&b.id));
+        assert_eq!(mgr.db.read().downloads.get(&b.id).unwrap().status, "queued");
+    }
+
+    #[tokio::test]
+    async fn queue_position_is_preserved_when_item_starts() {
+        let mgr = make_test_manager(1);
+
+        let a = mgr.start_download("aaaa111111111111111111111111111111111111", "Movie A", "tt0001", 0, 0, None, false);
+        let b = mgr.start_download("bbbb222222222222222222222222222222222222", "Movie B", "tt0002", 0, 0, None, false);
+        assert!(a.queue_position.is_some());
+        assert!(b.queue_position.is_some());
+        assert!(a.queue_position.unwrap() < b.queue_position.unwrap());
+
+        let b_pos = b.queue_position;
+        mgr.pause_download(&a.id);
+
+        // b should have started AND kept its queue_position
+        let active = mgr.active_downloads.read();
+        let b_active = active.get(&b.id).expect("Movie B should have started");
+        assert_eq!(b_active.meta.queue_position, b_pos);
     }
 }
 
