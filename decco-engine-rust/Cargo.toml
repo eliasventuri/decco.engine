@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.9"
+version = "2.0.11"
 edition = "2021"
 authors = ["Decco Team"]
 license = "MIT"
@@ -16,7 +16,7 @@ license = "MIT"
 tokio = { version = "1.40", features = ["full"] }
 axum = { version = "0.7", features = ["macros", "ws"] }
 tower-http = { version = "0.6", features = ["cors"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tracing = "0.1"

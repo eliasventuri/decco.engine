@@ -4,7 +4,9 @@ pub mod downloads;
 #[cfg(feature = "lan-server")]
 pub mod lan;
 pub mod live_proxy;
+pub mod mkv_subtitles;
 pub mod server;
+pub mod subtitle_sync;
 pub mod torrent;
 pub mod transcode;
 

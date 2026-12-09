@@ -2,6 +2,10 @@ use crate::cache::CacheManager;
 use crate::config::{find_exact_video_file, get_download_id, get_video_content_type};
 use crate::downloads::DownloadsManager;
 use crate::live_proxy::{handle_live_proxy, LiveProxyQuery};
+use crate::mkv_subtitles::extract_mkv_subtitle_cues_from_url;
+use crate::subtitle_sync::{
+    align_cues, decode_subtitle_bytes, parse_subtitle_cues, ReferenceTrack,
+};
 use crate::torrent::{prefetch_torrent_cache_file, TorrentEngineManager};
 use crate::transcode::{
     build_hls_vod_manifest, probe_media_url, spawn_hls_segment_transcoder,
@@ -19,7 +23,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use serde::Deserialize;
@@ -269,10 +273,15 @@ pub fn build_router(state: AppState) -> Router {
             get(handle_network_metered).post(handle_network_metered),
         )
         .route("/hls/:hash/:file", get(handle_hls_route))
+        .route("/subtitles/proxy", get(handle_subtitle_proxy))
         .route("/subtitles/:hash", get(handle_list_subtitles))
         .route(
             "/subtitles/:hash/extract/:index",
             get(handle_extract_subtitle),
+        )
+        .route(
+            "/subtitles/:hash/auto-sync",
+            post(handle_auto_sync_subtitles),
         )
         .route("/live/proxy", get(handle_live_proxy_route))
         .route(
@@ -590,10 +599,15 @@ pub fn build_lan_router(state: AppState) -> Router {
         .route("/status/events/:hash", get(handle_status_events))
         .route("/proxy/:hash", get(handle_proxy))
         .route("/hls/:hash/:file", get(handle_hls_route))
+        .route("/subtitles/proxy", get(handle_subtitle_proxy))
         .route("/subtitles/:hash", get(handle_list_subtitles))
         .route(
             "/subtitles/:hash/extract/:index",
             get(handle_extract_subtitle),
+        )
+        .route(
+            "/subtitles/:hash/auto-sync",
+            post(handle_auto_sync_subtitles),
         )
         .route(
             "/download/start",
@@ -1041,6 +1055,9 @@ async fn handle_proxy(
         .contains_key(&clean_hash)
     {
         state
+            .downloads_mgr
+            .pause_competing_streams_and_downloads(&clean_hash, None);
+        state
             .torrent_mgr
             .start_or_get_engine(&clean_hash, None, None, None, None)
             .await;
@@ -1136,6 +1153,9 @@ async fn handle_hls_route(
         let eng = if let Some(existing) = existing_opt {
             existing
         } else {
+            state
+                .downloads_mgr
+                .pause_competing_streams_and_downloads(&clean_hash, None);
             state
                 .torrent_mgr
                 .start_or_get_engine(&clean_hash, None, None, None, None)
@@ -1344,6 +1364,335 @@ async fn handle_extract_subtitle(
             error!("[Subtitles] Extraction error: {}", e);
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct SubtitleProxyQuery {
+    url: String,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+async fn handle_subtitle_proxy(
+    State(state): State<AppState>,
+    Query(query): Query<SubtitleProxyQuery>,
+) -> Response {
+    let target = query.url.trim();
+    if !(target.starts_with("http://") || target.starts_with("https://")) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid subtitle URL scheme" })),
+        )
+            .into_response();
+    }
+
+    let resp = match state
+        .http_client
+        .get(target)
+        .header("User-Agent", "Decco/2.0 (SubtitleProxy)")
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("Upstream status {}", r.status()) })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("Failed to fetch subtitle: {}", e) })),
+            )
+                .into_response();
+        }
+    };
+
+    let bytes = match resp.bytes().await {
+        Ok(b) if b.len() <= 4 * 1024 * 1024 => b,
+        Ok(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "Subtitle file too large" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("Failed to read subtitle bytes: {}", e) })),
+            )
+                .into_response();
+        }
+    };
+
+    let decoded = decode_subtitle_bytes(&bytes);
+    let wants_vtt = query
+        .format
+        .as_deref()
+        .map(|f| f.eq_ignore_ascii_case("vtt"))
+        .unwrap_or(false);
+
+    let (body, content_type) = if wants_vtt {
+        let vtt = if decoded.trim_start().starts_with("WEBVTT") {
+            decoded
+        } else {
+            srt_to_webvtt(&decoded)
+        };
+        (vtt, "text/vtt; charset=utf-8")
+    } else {
+        (decoded, "text/plain; charset=utf-8")
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", content_type)
+        .header("Cache-Control", "public, max-age=3600")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutoSyncCandidateInput {
+    id: String,
+    url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutoSyncRequest {
+    candidates: Vec<AutoSyncCandidateInput>,
+    #[serde(default)]
+    reference_track_index: Option<usize>,
+}
+
+fn is_text_subtitle_codec(codec: &str) -> bool {
+    let c = codec.to_ascii_lowercase();
+    !matches!(
+        c.as_str(),
+        "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub" | "pgssub" | "vobsub"
+    )
+}
+
+async fn extract_reference_cues(proxy_url: &str, track_index: usize) -> Option<Vec<(u64, u64)>> {
+    let mut child = spawn_subtitle_extractor(proxy_url, track_index).await.ok()?;
+    let mut stdout = child.stdout.take()?;
+    let mut buf = Vec::with_capacity(64 * 1024);
+
+    let read_res = tokio::time::timeout(Duration::from_secs(14), async {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stdout.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() >= 2 * 1024 * 1024 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+    .await;
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+
+    if read_res.is_err() && buf.is_empty() {
+        return None;
+    }
+
+    let text = decode_subtitle_bytes(&buf);
+    let cues = parse_subtitle_cues(&text);
+    if cues.len() >= 15 {
+        Some(cues)
+    } else {
+        None
+    }
+}
+
+async fn handle_auto_sync_subtitles(
+    State(state): State<AppState>,
+    AxumPath(hash): AxumPath<String>,
+    Json(payload): Json<AutoSyncRequest>,
+) -> Response {
+    let clean_hash = hash.trim().to_ascii_lowercase();
+    if payload.candidates.is_empty() {
+        return Json(json!({
+            "matched": false,
+            "reason": "no_candidates",
+            "evaluatedCount": 0
+        }))
+        .into_response();
+    }
+
+    let embedded_tracks = {
+        let guard = state.torrent_mgr.active_engines.read();
+        let Some(eng) = guard.get(&clean_hash) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "matched": false, "reason": "engine_not_found" })),
+            )
+                .into_response();
+        };
+        if eng.video_file.is_none() {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "matched": false, "reason": "video_not_found" })),
+            )
+                .into_response();
+        }
+        eng.embedded_subtitles.clone().unwrap_or_default()
+    };
+
+    let port = *state.torrent_mgr.primary_port.read();
+    let proxy_url = format!("http://127.0.0.1:{}/proxy/{}", port, clean_hash);
+
+    // 1. Primary (cross-platform, zero-ffmpeg): pure-Rust Matroska (MKV/WebM) cue extractor.
+    //    Works standalone on Android Mobile, Android TV, and Desktop without ffprobe/ffmpeg.
+    let mut references: Vec<ReferenceTrack> = Vec::new();
+    let mkv_tracks = extract_mkv_subtitle_cues_from_url(
+        &state.http_client,
+        &proxy_url,
+        state.auth_token.as_deref(),
+    )
+    .await;
+    for track in mkv_tracks.into_iter().take(2) {
+        if track.cues.len() >= 8 {
+            if let Some(reference) = ReferenceTrack::from_cues(&track.cues) {
+                info!(
+                    "[Subtitles/AutoSync] Pure-Rust MKV reference track #{} ({}, {} cues)",
+                    track.track_number,
+                    track.language,
+                    track.cues.len()
+                );
+                references.push(reference);
+            }
+        }
+    }
+
+    // 2. Fallback (Desktop / non-MKV like MP4 mov_text, or MKV before ffprobe finished):
+    //    Try ffmpeg extraction; if embedded_tracks isn't probed yet, probe track 0 directly.
+    if references.is_empty() {
+        let mut ref_indices: Vec<usize> = Vec::new();
+        if let Some(explicit) = payload.reference_track_index {
+            ref_indices.push(explicit);
+        } else if !embedded_tracks.is_empty() {
+            let mut text_tracks: Vec<_> = embedded_tracks
+                .iter()
+                .filter(|t| is_text_subtitle_codec(&t.codec))
+                .collect();
+            text_tracks.sort_by_key(|t| {
+                let lang = t.language.to_ascii_lowercase();
+                let forced_penalty = if t.is_forced { 10 } else { 0 };
+                let lang_rank = if lang.starts_with("en") {
+                    0
+                } else if lang.starts_with("es") || lang.starts_with("sp") {
+                    1
+                } else {
+                    2
+                };
+                (forced_penalty, lang_rank, t.track_index)
+            });
+            for t in text_tracks.into_iter().take(2) {
+                ref_indices.push(t.track_index);
+            }
+        } else {
+            // ffprobe may not have populated embedded_tracks yet — try first subtitle stream directly
+            ref_indices.push(0);
+        }
+
+        for track_idx in ref_indices {
+            if let Some(cues) = extract_reference_cues(&proxy_url, track_idx).await {
+                if let Some(reference) = ReferenceTrack::from_cues(&cues) {
+                    references.push(reference);
+                }
+            }
+        }
+    }
+
+    if references.is_empty() {
+        return Json(json!({
+            "matched": false,
+            "reason": "no_embedded_reference",
+            "evaluatedCount": 0
+        }))
+        .into_response();
+    }
+
+    let mut evaluated = 0usize;
+    let mut best_match: Option<(String, String, i64, f64)> = None;
+
+    for cand in payload.candidates.iter().take(6) {
+        let target = cand.url.trim();
+        if !(target.starts_with("http://") || target.starts_with("https://")) {
+            continue;
+        }
+        let Ok(resp) = state
+            .http_client
+            .get(target)
+            .header("User-Agent", "Decco/2.0 (SubtitleAutoSync)")
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(bytes) = resp.bytes().await else {
+            continue;
+        };
+        if bytes.len() > 4 * 1024 * 1024 {
+            continue;
+        }
+        let text = decode_subtitle_bytes(&bytes);
+        let cues = parse_subtitle_cues(&text);
+        if cues.len() < 15 {
+            continue;
+        }
+        evaluated += 1;
+
+        if let Some(res) = align_cues(&references, &cues) {
+            let is_better = best_match
+                .as_ref()
+                .map_or(true, |(_, _, _, best_score)| res.score > *best_score);
+            if is_better {
+                best_match = Some((cand.id.clone(), cand.url.clone(), res.offset_ms, res.score));
+            }
+            // Early exit on very high confidence match
+            if res.score >= 0.94 {
+                break;
+            }
+        }
+    }
+
+    if let Some((best_id, best_url, offset_ms, score)) = best_match {
+        info!(
+            "[Subtitles/AutoSync] Matched {} for {} (offset={}ms, score={:.3}, evaluated={})",
+            best_id, clean_hash, offset_ms, score, evaluated
+        );
+        Json(json!({
+            "matched": true,
+            "bestId": best_id,
+            "bestUrl": best_url,
+            "offsetMs": offset_ms,
+            "score": score,
+            "evaluatedCount": evaluated
+        }))
+        .into_response()
+    } else {
+        Json(json!({
+            "matched": false,
+            "reason": "no_alignment_match",
+            "evaluatedCount": evaluated
+        }))
+        .into_response()
     }
 }
 

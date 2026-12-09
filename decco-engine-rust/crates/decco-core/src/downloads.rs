@@ -547,10 +547,22 @@ impl DownloadsManager {
             .saturating_add(1)
     }
 
+    /// Returns the active streaming hash if `auto_pause_on_playback` is enabled and a real-time
+    /// stream is currently active (even while connecting/waiting for seeds).
+    fn active_blocking_stream_hash(&self) -> Option<String> {
+        if !self.db.read().settings.auto_pause_on_playback {
+            return None;
+        }
+        self.torrent_mgr.active_streaming_hash.read().clone()
+    }
+
     /// Starts queued downloads up to `settings.max_concurrent` (at most 1 active episode per torrent pack
     /// so each episode gets 100% of the pack's swarm bandwidth without stalling sibling episodes).
     /// Stalled downloads do not count against `max_concurrent`, so healthy queued items proceed immediately.
     pub fn pump_download_queue(self: &Arc<Self>) {
+        if self.active_blocking_stream_hash().is_some() {
+            return;
+        }
         let queued_items = {
             let db_guard = self.db.read();
             let active_guard = self.active_downloads.read();
@@ -626,6 +638,15 @@ impl DownloadsManager {
     /// Used after user-initiated queue reordering or lowering `max_concurrent` so higher-priority
     /// queued items immediately preempt lower-priority active items without losing progress.
     pub fn reconcile_queue(self: &Arc<Self>) {
+        if let Some(stream_hash) = self.active_blocking_stream_hash() {
+            // Never promote queued downloads while a real-time stream is active.
+            // If any competing downloads are still active (e.g. user just enabled auto-pause),
+            // pause them immediately so playback keeps 100% bandwidth priority.
+            self.pause_competing_streams_and_downloads(&stream_hash, None);
+            self.save_downloads_meta_async();
+            self.broadcast_download_events();
+            return;
+        }
         let (to_demote_ids, to_start_items) = {
             let db_guard = self.db.read();
             let active_guard = self.active_downloads.read();
@@ -798,11 +819,16 @@ impl DownloadsManager {
         });
         let download_dir_str = download_dir_path.to_string_lossy().to_string();
 
-        // Concurrency & same-pack serialization check:
+        // Concurrency, active-stream auto-pause & same-pack serialization check:
         // BitTorrent downloads pieces sequentially within a torrent, so running >1 episode of the
         // same pack simultaneously starves the second episode at 0 KB/s. Auto-queue sibling episodes
         // of the same pack so they download back-to-back at 100% speed on the shared swarm.
+        // Also, when a real-time stream is active and auto-pause is enabled, hold new background
+        // downloads (for other hashes) in auto-paused state until playback ends.
         if !bypass_queue {
+            let blocking_stream = self
+                .active_blocking_stream_hash()
+                .filter(|stream_hash| stream_hash != &clean_hash);
             let (max_concurrent, currently_downloading, active_total, same_hash_busy, existing_entry, next_pos) = {
                 let db_guard = self.db.read();
                 let active_guard = self.active_downloads.read();
@@ -834,12 +860,19 @@ impl DownloadsManager {
                 (max_concurrent.saturating_mul(4)).max(8)
             };
 
-            if same_hash_busy
+            if blocking_stream.is_some()
+                || same_hash_busy
                 || (max_concurrent > 0
                     && (currently_downloading >= max_concurrent
                         || active_total >= max_total_active))
             {
-                if same_hash_busy {
+                let held_for_stream = blocking_stream.is_some();
+                if let Some(ref stream_hash) = blocking_stream {
+                    info!(
+                        "[Downloads] Active stream ({}) in progress. Holding background download \"{}\" ({}) paused until playback ends.",
+                        &stream_hash[..stream_hash.len().min(12)], title, download_id
+                    );
+                } else if same_hash_busy {
                     info!(
                         "[Downloads] Another episode from pack {} is active. Queueing {} S{:02}E{:02} for sequential download.",
                         &clean_hash[..clean_hash.len().min(12)], title, season, episode
@@ -886,7 +919,11 @@ impl DownloadsManager {
                         .as_ref()
                         .map(|e| e.subtitles.clone())
                         .unwrap_or_default(),
-                    status: "queued".to_string(),
+                    status: if held_for_stream {
+                        "paused".to_string()
+                    } else {
+                        "queued".to_string()
+                    },
                     progress: existing_entry.as_ref().map(|e| e.progress).unwrap_or(0.0),
                     speed: 0,
                     peers: 0,
@@ -896,7 +933,7 @@ impl DownloadsManager {
                         .as_ref()
                         .map(|e| e.downloaded_bytes)
                         .unwrap_or(0),
-                    auto_paused_for_stream: false,
+                    auto_paused_for_stream: held_for_stream,
                     started_at: existing_entry.as_ref().map(|e| e.started_at).unwrap_or(now),
                     completed_at: None,
                     queue_position: Some(preserved_pos),
@@ -1992,9 +2029,10 @@ impl DownloadsManager {
                         to_resume.len()
                     );
                     dl_mgr_resume.save_downloads_meta_async();
-                    dl_mgr_resume.pump_download_queue();
-                    dl_mgr_resume.broadcast_download_events();
                 }
+                // Always pump queue after stream stops so both auto-resumed AND already-queued items proceed
+                dl_mgr_resume.pump_download_queue();
+                dl_mgr_resume.broadcast_download_events();
             });
 
             *dl_mgr.auto_resume_handle.write() = Some(resume_task);
@@ -2232,6 +2270,47 @@ mod tests {
         let active = mgr.active_downloads.read();
         let b_active = active.get(&b.id).expect("Movie B should have started");
         assert_eq!(b_active.meta.queue_position, b_pos);
+    }
+
+    #[tokio::test]
+    async fn active_stream_blocks_queue_promotion_and_new_background_downloads() {
+        let mgr = make_test_manager(1);
+
+        let a = mgr.start_download("aaaa111111111111111111111111111111111111", "Movie A", "tt0001", 0, 0, None, false);
+        let b = mgr.start_download("bbbb222222222222222222222222222222222222", "Movie B", "tt0002", 0, 0, None, false);
+        assert!(mgr.active_downloads.read().contains_key(&a.id));
+        assert_eq!(b.status, "queued");
+
+        // User starts a real-time stream (even before seeds/metadata arrive)
+        let stream_hash = "cccc333333333333333333333333333333333333";
+        mgr.pause_competing_streams_and_downloads(stream_hash, None);
+
+        // Movie A must be immediately auto-paused, and Movie B must NOT be promoted
+        assert!(mgr.active_downloads.read().is_empty());
+        {
+            let db = mgr.db.read();
+            let a_saved = db.downloads.get(&a.id).unwrap();
+            assert_eq!(a_saved.status, "paused");
+            assert!(a_saved.auto_paused_for_stream);
+            assert_eq!(db.downloads.get(&b.id).unwrap().status, "queued");
+        }
+
+        // Reordering queue or updating settings during active stream must NOT start Movie B
+        mgr.reorder_downloads(&[b.id.clone(), a.id.clone()]);
+        assert!(mgr.active_downloads.read().is_empty());
+        mgr.update_settings(Some(2), Some(true));
+        assert!(mgr.active_downloads.read().is_empty());
+
+        // Adding a brand new background download during active stream must stay paused-for-stream
+        let d = mgr.start_download("dddd444444444444444444444444444444444444", "Movie D", "tt0004", 0, 0, None, false);
+        assert_eq!(d.status, "paused");
+        assert!(d.auto_paused_for_stream);
+        assert!(mgr.active_downloads.read().is_empty());
+
+        // Once stream ends (active_streaming_hash cleared), pumping queue resumes queued items
+        *mgr.torrent_mgr.active_streaming_hash.write() = None;
+        mgr.pump_download_queue();
+        assert!(mgr.active_downloads.read().contains_key(&b.id));
     }
 }
 

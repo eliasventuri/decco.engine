@@ -1098,15 +1098,48 @@ impl TorrentEngineManager {
                     add_opts.output_folder =
                         Some(save_dir_for_task.to_string_lossy().to_string());
 
+                    // Abort if this engine was paused/destroyed while fetching .torrent metadata
+                    if !mgr.active_engines.read().contains_key(&hash_for_task) {
+                        info!(
+                            "[Engine] Aborting torrent add for {} (engine was paused/destroyed before start)",
+                            hash_for_task
+                        );
+                        return;
+                    }
+
                     match session.add_torrent(final_target, Some(add_opts)).await {
                         Ok(response) => {
                             if let Some(handle) = response.into_handle() {
+                                // Guard against pause/destroy race while `add_torrent` was awaiting
+                                if !mgr.active_engines.read().contains_key(&hash_for_task) {
+                                    let _ = session
+                                        .delete(librqbit::api::TorrentIdOrHash::Id(handle.id()), false)
+                                        .await;
+                                    info!(
+                                        "[Engine] Deleted in-flight torrent {} (engine was paused/destroyed during add)",
+                                        hash_for_task
+                                    );
+                                    return;
+                                }
                                 {
                                     mgr.rqbit_handles
                                         .write()
                                         .insert(hash_for_task.clone(), handle.clone());
                                 }
                                 let _ = handle.wait_until_initialized().await;
+
+                                // Guard again after metadata/checksum init in case engine was paused/destroyed while waiting
+                                if !mgr.active_engines.read().contains_key(&hash_for_task) {
+                                    mgr.rqbit_handles.write().remove(&hash_for_task);
+                                    let _ = session
+                                        .delete(librqbit::api::TorrentIdOrHash::Id(handle.id()), false)
+                                        .await;
+                                    info!(
+                                        "[Engine] Deleted initialized torrent {} (engine was paused/destroyed during init)",
+                                        hash_for_task
+                                    );
+                                    return;
+                                }
 
                                 let mut discovered_files = Vec::new();
                                 let _ = handle.with_metadata(|meta| {
