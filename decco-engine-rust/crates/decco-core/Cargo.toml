@@ -35,6 +35,8 @@ sysinfo.workspace = true
 dirs.workspace = true
 percent-encoding = "2.3"
 once_cell = "1.20"
+librqbit-sha1-wrapper = { version = "9.1", default-features = false, features = ["sha1-ring"] }
+librqbit-core = { version = "9.1", default-features = false, features = ["sha1-ring"] }
 
 [features]
 default = ["rqbit-backend", "lan-server"]

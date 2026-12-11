@@ -741,7 +741,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "decco-android"
-version = "2.0.11"
+version = "2.0.13"
 dependencies = [
  "decco-core",
  "jni 0.21.1",
@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "decco-core"
-version = "2.0.11"
+version = "2.0.13"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -766,6 +766,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "librqbit",
+ "librqbit-core",
+ "librqbit-sha1-wrapper",
  "once_cell",
  "parking_lot",
  "percent-encoding",
@@ -790,12 +792,13 @@ dependencies = [
 
 [[package]]
 name = "decco-desktop"
-version = "2.0.11"
+version = "2.0.13"
 dependencies = [
  "anyhow",
  "decco-core",
  "hex",
  "image",
+ "librqbit",
  "muda",
  "open",
  "parking_lot",

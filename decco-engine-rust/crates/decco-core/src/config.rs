@@ -16,8 +16,12 @@ pub const PORTS_TO_TRY: &[u16] = &[18889, 18888, 28888, 38888, 48888, 8888];
 /// HLS Segment duration in seconds
 pub const SEGMENT_DURATION: u64 = 10;
 
-/// Cache expiration TTL: 72 hours in milliseconds
-pub const CACHE_MAX_AGE_MS: u64 = 72 * 60 * 60 * 1000;
+/// Cache expiration TTL: 7 days (1 week) in milliseconds
+pub const CACHE_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Maximum number of cached (non-download) streaming torrents kept seeding simultaneously
+pub const MAX_CACHED_STREAM_SEEDS_DEFAULT: usize = 12;
+pub const MAX_CACHED_STREAM_SEEDS_TV: usize = 2;
 
 /// Grace period before destroying a stopped stream (6 seconds)
 pub const STOP_GRACE_PERIOD_MS: u64 = 6000;

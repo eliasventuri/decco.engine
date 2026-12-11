@@ -29,8 +29,12 @@ const CORROBORATE_MIN_REFERENCES: usize = 2;
 const CORROBORATE_MAX_OFFSET_DELTA_MS: i64 = 500;
 const CONSTANT_MAX_IQR_MS: f64 = 1200.0;
 const CONSTANT_MAX_SLOPE: f64 = 0.004;
-const MIN_RESIDUAL_POINTS: usize = 20;
+const MIN_RESIDUAL_POINTS: usize = 12;
 const RESIDUAL_MATCH_TOLERANCE_MS: f64 = 750.0;
+const EVENT_MATCH_TOLERANCE_MS: f64 = 550.0;
+const EVENT_MIN_REF_STARTS: usize = 8;
+const EVENT_MIN_MATCHED: usize = 8;
+const EVENT_MIN_MARGIN: f64 = 0.04;
 
 /// Decodes raw subtitle bytes safely:
 /// 1. UTF-8 (with or without BOM) — fixes undeclared UTF-8 addons (Č, Š, Ž, á, é, ñ, etc.)
@@ -94,6 +98,7 @@ pub fn decode_subtitle_bytes(bytes: &[u8]) -> String {
 #[derive(Clone, Debug)]
 pub struct ReferenceTrack {
     active: Vec<i64>,
+    start_bins_dilated: Vec<i64>,
     starts: Vec<f64>,
 }
 
@@ -101,12 +106,22 @@ impl ReferenceTrack {
     /// Builds a timing reference from extracted embedded subtitle cues.
     pub fn from_cues(cues: &[(u64, u64)]) -> Option<Self> {
         let candidate = CandidateData::from_cues(cues)?;
-        if candidate.activity.len() < MIN_ACTIVE_BINS {
+        if candidate.activity.len() < MIN_ACTIVE_BINS && candidate.starts.len() < EVENT_MIN_REF_STARTS {
             return None;
         }
         let starts = candidate.starts.iter().map(|&s| s as f64).collect();
+        let mut start_bins_dilated = Vec::with_capacity(candidate.start_bins.len() * 3);
+        for &b in &candidate.start_bins {
+            start_bins_dilated.push(b - 1);
+            start_bins_dilated.push(b);
+            start_bins_dilated.push(b + 1);
+        }
+        start_bins_dilated.sort_unstable();
+        start_bins_dilated.dedup();
+
         Some(Self {
             active: candidate.activity,
+            start_bins_dilated,
             starts,
         })
     }
@@ -207,6 +222,7 @@ pub fn align_cues(references: &[ReferenceTrack], cues: &[(u64, u64)]) -> Option<
 
 struct CandidateData {
     activity: Vec<i64>,
+    start_bins: Vec<i64>,
     starts: Vec<i64>,
 }
 
@@ -214,6 +230,7 @@ impl CandidateData {
     fn from_cues(cues: &[(u64, u64)]) -> Option<Self> {
         let mut intervals = Vec::new();
         let mut starts = Vec::new();
+        let mut start_bins = Vec::new();
 
         for &(start_ms, end_ms) in cues {
             if end_ms <= start_ms || end_ms > MAX_CUE_MS {
@@ -225,6 +242,7 @@ impl CandidateData {
             let end_bin = (end_ms - 1) / OFFSET_STEP_MS;
             intervals.push((start_bin, end_bin));
             starts.push(start_ms);
+            start_bins.push(start_bin);
         }
 
         if intervals.is_empty() {
@@ -244,8 +262,14 @@ impl CandidateData {
         }
         activity.extend(current.0..=current.1);
         starts.sort_unstable();
+        start_bins.sort_unstable();
+        start_bins.dedup();
 
-        Some(Self { activity, starts })
+        Some(Self {
+            activity,
+            start_bins,
+            starts,
+        })
     }
 }
 
@@ -255,6 +279,7 @@ enum AlignmentTier {
     None,
     Jaccard,
     Containment,
+    Event,
     Corroborated,
 }
 
@@ -487,6 +512,17 @@ fn align_candidate(reference: &ReferenceTrack, candidate: &CandidateData) -> Can
         tier = AlignmentTier::None;
     }
 
+    // Fallback: Start-time alignment (handles cross-language duration differences & partial Range samples)
+    let (tier, score, offset_ms) = if tier == AlignmentTier::None {
+        if let Some((ev_score, ev_offset)) = event_verify_starts(reference, candidate) {
+            (AlignmentTier::Event, ev_score, ev_offset)
+        } else {
+            (tier, score, offset_ms)
+        }
+    } else {
+        (tier, score, offset_ms)
+    };
+
     CandidateAlignment {
         tier,
         score,
@@ -496,6 +532,75 @@ fn align_candidate(reference: &ReferenceTrack, candidate: &CandidateData) -> Can
         containment_overlap: alignment.containment_overlap,
         cmargin: alignment.cmargin,
     }
+}
+
+/// Aligns purely on cue start timestamps (matching Stremio's `event_verify`),
+/// which succeeds reliably across different languages (e.g. English embedded vs Spanish external)
+/// and on partial HTTP Range samples where cue durations differ.
+fn event_verify_starts(reference: &ReferenceTrack, candidate: &CandidateData) -> Option<(f64, i64)> {
+    if reference.starts.len() < EVENT_MIN_REF_STARTS || candidate.starts.len() < EVENT_MIN_MATCHED {
+        return None;
+    }
+
+    let coarse = estimate_alignment(&reference.start_bins_dilated, &candidate.start_bins);
+    if coarse.cmargin < EVENT_MIN_MARGIN && coarse.margin < EVENT_MIN_MARGIN {
+        return None;
+    }
+
+    let shift = coarse.containment_offset_ms as f64;
+    let cand_f64: Vec<f64> = candidate.starts.iter().map(|&s| s as f64).collect();
+    let mut points = Vec::new();
+    let mut c_idx = 0usize;
+
+    // For each reference start, find closest shifted candidate start
+    for &ref_start in &reference.starts {
+        let target_cand = ref_start - shift;
+        while c_idx + 1 < cand_f64.len() && cand_f64[c_idx + 1] <= target_cand {
+            c_idx += 1;
+        }
+        let mut best_delta = (cand_f64[c_idx] + shift) - ref_start;
+        if c_idx + 1 < cand_f64.len() {
+            let next_delta = (cand_f64[c_idx + 1] + shift) - ref_start;
+            if next_delta.abs() < best_delta.abs() {
+                best_delta = next_delta;
+            }
+        }
+        if best_delta.abs() <= EVENT_MATCH_TOLERANCE_MS {
+            points.push((ref_start, best_delta));
+        }
+    }
+
+    if points.len() < EVENT_MIN_MATCHED {
+        return None;
+    }
+
+    let match_ratio = points.len() as f64 / reference.starts.len() as f64;
+    let span = (cand_f64[cand_f64.len() - 1] - cand_f64[0]).max(1.0);
+    let chance = (cand_f64.len() as f64 * 2.0 * EVENT_MATCH_TOLERANCE_MS / span).min(0.85);
+    let floor = (chance + 0.18).max(0.45);
+    if match_ratio < floor {
+        return None;
+    }
+
+    let mut residuals: Vec<f64> = points.iter().map(|p| p.1).collect();
+    residuals.sort_by(f64::total_cmp);
+    let median_residual = quantile(&residuals, 0.5);
+    let iqr = quantile(&residuals, 0.75) - quantile(&residuals, 0.25);
+    if iqr > CONSTANT_MAX_IQR_MS {
+        return None;
+    }
+
+    if let Some(slope) = robust_line_slope(&points) {
+        if slope.abs() > CONSTANT_MAX_SLOPE {
+            return None;
+        }
+    }
+
+    let refined_raw = shift - median_residual;
+    let refined_step = ((refined_raw / OFFSET_STEP_MS as f64).round() as i64) * OFFSET_STEP_MS;
+    (-MAX_OFFSET_MS..=MAX_OFFSET_MS)
+        .contains(&refined_step)
+        .then_some((match_ratio, refined_step))
 }
 
 fn check_constant_offset(ref_starts: &[f64], cand_starts: &[i64], offset_ms: i64) -> bool {
@@ -746,5 +851,32 @@ mod tests {
         // Windows-1252 bytes for "áéíóúñ"
         let cp1252 = [0xE1u8, 0xE9, 0xED, 0xF3, 0xFA, 0xF1];
         assert_eq!(decode_subtitle_bytes(&cp1252), "áéíóúñ");
+    }
+
+    #[test]
+    fn test_cross_language_partial_range_event_sync() {
+        // Simulate a full 120-cue Spanish external subtitle shifted early by -4250ms,
+        // vs a partial 30-cue English embedded reference sampled from 3 scenes (15%, 35%, 55%)
+        // with different durations (default 2000ms SimpleBlock vs real 1100-3200ms Spanish cues).
+        let mut full_spanish = Vec::new();
+        let mut partial_english = Vec::new();
+        let mut cursor = 10_000u64;
+        for i in 0..120u64 {
+            let es_dur = 1_100 + ((i * 881) % 2_300);
+            let gap = 1_200 + ((i * 2_111) % 6_100);
+            let start = cursor;
+            // Spanish external is 4.25s early (needs +4250ms offset)
+            full_spanish.push((start - 4_250, start - 4_250 + es_dur));
+            // Sample 10 cues each around indices 15..25, 45..55, 75..85 with fixed 2000ms SimpleBlock dur
+            if (15..25).contains(&i) || (45..55).contains(&i) || (75..85).contains(&i) {
+                // Slight natural ±120ms start jitter between languages
+                let jitter = if i % 2 == 0 { 80 } else { 0 };
+                partial_english.push((start + jitter, start + jitter + 2_000));
+            }
+            cursor += es_dur + gap;
+        }
+        let reference = ReferenceTrack::from_cues(&partial_english).expect("reference");
+        let aligned = align_cues(&[reference], &full_spanish).expect("aligned via event_verify");
+        assert!((aligned.offset_ms - 4_250).abs() <= 250);
     }
 }

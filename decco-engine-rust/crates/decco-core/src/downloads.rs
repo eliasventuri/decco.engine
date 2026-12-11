@@ -1980,11 +1980,18 @@ impl DownloadsManager {
                 .any(|dl| dl.meta.hash == hash_clone);
 
             if !is_shared {
-                dl_mgr.torrent_mgr.destroy_engine(&hash_clone);
-                info!(
-                    "[Engine] Stopped streaming engine for {} (playback exited after grace period)",
-                    hash_clone
-                );
+                let kept_seeding = dl_mgr.torrent_mgr.enter_seed_only_mode(&hash_clone).await;
+                if kept_seeding {
+                    info!(
+                        "[Engine] Stream playback exited for {} after grace period; kept active in seed-only mode",
+                        hash_clone
+                    );
+                } else {
+                    info!(
+                        "[Engine] Stopped streaming engine for {} (playback exited after grace period)",
+                        hash_clone
+                    );
+                }
             } else {
                 // Keep shared pack engine alive for active downloads, but drop the stopped stream's file from only_files
                 if let Some(eng) = dl_mgr.torrent_mgr.active_engines.write().get_mut(&hash_clone) {

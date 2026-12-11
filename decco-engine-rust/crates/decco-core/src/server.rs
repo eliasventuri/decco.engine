@@ -776,14 +776,11 @@ async fn handle_start(
     let clean_hash = hash.trim().to_ascii_lowercase();
     let dl_id = get_download_id(&clean_hash, query.season, query.episode, query.file_idx);
 
-    state
-        .downloads_mgr
-        .pause_competing_streams_and_downloads(&clean_hash, Some(&dl_id));
-
-    // Check if already completed in downloads database
+    // Check if already completed in downloads database FIRST — local/LAN file playback
+    // does not use P2P bandwidth, so it must NOT auto-pause active downloads.
     if let Some((entry, local_path)) = state.downloads_mgr.find_completed_video_path(&dl_id) {
         info!(
-            "[HTTP Start] {} (ID: {}) is fully downloaded. Creating mock engine.",
+            "[HTTP Start] {} (ID: {}) is fully downloaded. Creating mock engine without pausing downloads.",
             clean_hash, dl_id
         );
         state.torrent_mgr.register_mock_engine_from_local_file(
@@ -800,6 +797,10 @@ async fn handle_start(
             "episode": query.episode
         }));
     }
+
+    state
+        .downloads_mgr
+        .pause_competing_streams_and_downloads(&clean_hash, Some(&dl_id));
 
     info!(
         "[HTTP Start] hash: {}, fileIdx: {:?}, S{:?}E{:?}",
@@ -880,7 +881,7 @@ async fn handle_status_events(
 async fn handle_cache_clear(State(state): State<AppState>) -> impl IntoResponse {
     let active_hashes = state.active_torrent_hashes();
     let protected = state.protected_cache_hashes();
-    state.torrent_mgr.destroy_engines_except(&protected);
+    state.torrent_mgr.destroy_engines_except_async(&protected).await;
     match state.cache_mgr.clear_all_streaming_cache(&active_hashes) {
         Ok(()) => (
             StatusCode::OK,
@@ -1110,9 +1111,39 @@ async fn handle_proxy(
         .on_proxy_range_request(&clean_hash, start_byte);
 
     #[cfg(feature = "rqbit-backend")]
-    if let Some(torrent_stream) = state.torrent_mgr.open_stream_for_hash(&clean_hash).await {
+    {
         let content_type = get_video_content_type(&vf.name);
-        return serve_reader_with_range(torrent_stream, vf.length, content_type, &headers).await;
+        let mut rehydrated = false;
+        for attempt in 0..24 {
+            if let Some(torrent_stream) = state.torrent_mgr.open_stream_for_hash(&clean_hash).await {
+                return serve_reader_with_range(torrent_stream, vf.length, content_type, &headers).await;
+            }
+            let (is_mock_now, is_user_paused) = state
+                .torrent_mgr
+                .active_engines
+                .read()
+                .get(&clean_hash)
+                .map(|e| (e.is_mock, e.status == "paused"))
+                .unwrap_or((false, false));
+            if is_mock_now {
+                break;
+            }
+            // If handle disappeared mid-playback (e.g. session reset/eviction), rehydrate once
+            if attempt == 5 && !rehydrated && !is_user_paused {
+                rehydrated = true;
+                warn!(
+                    "[Proxy] open_stream_for_hash({}) still unavailable after 5 attempts; rehydrating engine",
+                    clean_hash
+                );
+                let _ = state
+                    .torrent_mgr
+                    .start_or_get_engine(&clean_hash, None, None, None, None)
+                    .await;
+            }
+            if attempt < 23 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
     }
 
     // Only fall back to direct disk read for mock (already-completed local) engines.
@@ -1125,8 +1156,10 @@ async fn handle_proxy(
         .map(|e| e.is_mock)
         .unwrap_or(false);
     if !is_mock_engine {
+        warn!("[Proxy] Returning 503 for {} after retries exhausted", clean_hash);
         return (
             StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, "2")],
             "Torrent stream still initializing",
         )
             .into_response();
@@ -2084,7 +2117,7 @@ pub async fn start_multiport_server(state: AppState) -> anyhow::Result<Vec<u16>>
         spawn_lan_tls_server(state.clone()).await;
     }
 
-    // Background startup tasks (restore downloads + hourly 72h cache cleanup)
+    // Background startup tasks (restore downloads + re-seed cached streams + hourly 7-day cache cleanup)
     let state_bg = state.clone();
     tokio::spawn(async move {
         let mut shutdown = state_bg.shutdown.subscribe();
@@ -2094,14 +2127,44 @@ pub async fn start_multiport_server(state: AppState) -> anyhow::Result<Vec<u16>>
         }
         state_bg.downloads_mgr.restore_downloads();
 
-        // Run cache cleanup on startup and then every hour
+        // Re-announce recent non-expired cached streaming torrents in passive seed-only mode
+        {
+            let state_seed = state_bg.clone();
+            tokio::spawn(async move {
+                let max_seeds = state_seed.torrent_mgr.max_cached_stream_seeds();
+                let protected_dl = state_seed.downloads_mgr.protected_download_hashes();
+                let recent = state_seed.cache_mgr.list_recent_torrents(max_seeds);
+                for (hash, _) in recent {
+                    if *state_seed.shutdown.borrow() {
+                        break;
+                    }
+                    if protected_dl.contains(&hash) {
+                        continue;
+                    }
+                    let save_dir = state_seed
+                        .torrent_mgr
+                        .config
+                        .streaming_cache_dir
+                        .join(&hash[..hash.len().min(16)]);
+                    state_seed
+                        .torrent_mgr
+                        .start_seed_only_engine(&hash, save_dir)
+                        .await;
+                }
+            });
+        }
+
+        // Run cache cleanup on startup and then every hour (7-day TTL)
         loop {
             if *shutdown.borrow() {
                 break;
             }
             let expired = state_bg.cache_mgr.collect_expired_hashes();
+            let protected_dl = state_bg.downloads_mgr.protected_download_hashes();
             for hash in expired {
-                state_bg.torrent_mgr.destroy_engine(&hash);
+                if !protected_dl.contains(&hash) {
+                    state_bg.torrent_mgr.destroy_engine_async(&hash).await;
+                }
             }
             let active_hashes: HashSet<String> = state_bg
                 .torrent_mgr

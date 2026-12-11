@@ -30,7 +30,7 @@ impl CacheManager {
     pub fn new(config: EngineConfig) -> Self {
         let meta = Self::load_from_disk(&config.cache_meta_path);
         info!(
-            "[Cache] {} cached streaming torrents available on disk (idle until played).",
+            "[Cache] {} cached streaming torrents available on disk (7-day TTL, eligible for P2P seeding).",
             meta.torrents.len()
         );
         Self {
@@ -119,7 +119,25 @@ impl CacheManager {
         info!("[Cache] Removed torrent {} from cache meta", clean_hash);
     }
 
-    /// Returns hashes that have expired past the 72h TTL and removes them from metadata
+    /// Returns non-expired cached streaming torrents ordered by most recently accessed first
+    pub fn list_recent_torrents(&self, limit: usize) -> Vec<(String, CachedTorrentEntry)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let now = now_ms();
+        let guard = self.meta.read();
+        let mut entries: Vec<(String, CachedTorrentEntry)> = guard
+            .torrents
+            .iter()
+            .filter(|(_, entry)| now.saturating_sub(entry.last_accessed) <= CACHE_MAX_AGE_MS)
+            .map(|(hash, entry)| (hash.clone(), entry.clone()))
+            .collect();
+        entries.sort_by(|a, b| b.1.last_accessed.cmp(&a.1.last_accessed));
+        entries.truncate(limit);
+        entries
+    }
+
+    /// Returns hashes that have expired past the 7-day TTL and removes them from metadata
     pub fn collect_expired_hashes(&self) -> Vec<String> {
         let now = now_ms();
         let mut expired = Vec::new();
@@ -276,6 +294,62 @@ mod tests {
             .read()
             .torrents
             .contains_key("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        let _ = std::fs::remove_dir_all(base_dir);
+    }
+
+    #[test]
+    fn cache_ttl_is_one_week_and_lists_recent_torrents() {
+        assert_eq!(CACHE_MAX_AGE_MS, 7 * 24 * 60 * 60 * 1000);
+        let base_dir = std::env::temp_dir().join(format!(
+            "decco_cache_ttl_test_{}_{}",
+            std::process::id(),
+            crate::config::now_ms()
+        ));
+        let config = EngineConfig::new(base_dir.clone(), false);
+        let manager = CacheManager::new(config);
+
+        let now = now_ms();
+        {
+            let mut guard = manager.meta.write();
+            guard.torrents.insert(
+                "recent_hash".to_string(),
+                CachedTorrentEntry {
+                    added_at: now - 10_000,
+                    last_accessed: now - 10_000,
+                    file_idx: Some(0),
+                    season: None,
+                    episode: None,
+                },
+            );
+            guard.torrents.insert(
+                "six_days_old".to_string(),
+                CachedTorrentEntry {
+                    added_at: now - 6 * 24 * 60 * 60 * 1000,
+                    last_accessed: now - 6 * 24 * 60 * 60 * 1000,
+                    file_idx: Some(0),
+                    season: None,
+                    episode: None,
+                },
+            );
+            guard.torrents.insert(
+                "eight_days_old".to_string(),
+                CachedTorrentEntry {
+                    added_at: now - 8 * 24 * 60 * 60 * 1000,
+                    last_accessed: now - 8 * 24 * 60 * 60 * 1000,
+                    file_idx: Some(0),
+                    season: None,
+                    episode: None,
+                },
+            );
+        }
+
+        let recent = manager.list_recent_torrents(10);
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].0, "recent_hash");
+        assert_eq!(recent[1].0, "six_days_old");
+
+        let expired = manager.collect_expired_hashes();
+        assert_eq!(expired, vec!["eight_days_old".to_string()]);
         let _ = std::fs::remove_dir_all(base_dir);
     }
 }

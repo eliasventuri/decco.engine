@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio_stream::StreamExt as _;
+use tracing::{info, warn};
 
 // Standard Matroska / EBML element IDs
 const ID_EBML: u32 = 0x1A45DFA3;
@@ -32,12 +33,9 @@ const ID_BLOCK_DURATION: u32 = 0x9B;
 const TRACK_TYPE_SUBTITLE: u64 = 17;
 const DEFAULT_TIMESTAMP_SCALE_NS: u64 = 1_000_000; // 1 ms
 const DEFAULT_CUE_DURATION_MS: u64 = 2_000;
-#[cfg(target_os = "android")]
-const MAX_SCAN_BYTES: usize = 24 * 1024 * 1024; // Safe RAM budget for Android TV / low-RAM devices
-#[cfg(not(target_os = "android"))]
-const MAX_SCAN_BYTES: usize = 64 * 1024 * 1024; // Desktop cap for high-bitrate 4K MKVs
-const INCREMENTAL_CHECK_STEP: usize = 8 * 1024 * 1024;
-const EARLY_STOP_CUES: usize = 25;
+const HEADER_SCAN_BYTES: u64 = 2 * 1024 * 1024; // 2 MB for EBML + Info + Tracks
+const SLICE_SCAN_BYTES: u64 = 3 * 1024 * 1024;  // 3 MB per Range sample (fast over P2P, low RAM on Android TV)
+const EARLY_SLICE_BYTES: u64 = 4 * 1024 * 1024; // 4 MB right after header (usually already buffered by player)
 const TARGET_CUES_PER_TRACK: usize = 160;
 
 #[derive(Debug, Clone)]
@@ -61,6 +59,37 @@ struct TrackMeta {
 fn is_text_mkv_codec(codec_id: &str) -> bool {
     let upper = codec_id.to_ascii_uppercase();
     upper.starts_with("S_TEXT/") || upper == "S_UTF8" || upper == "S_ASS" || upper == "S_SSA"
+}
+
+fn is_supported_mkv_subtitle_codec(codec_id: &str) -> bool {
+    if is_text_mkv_codec(codec_id) {
+        return true;
+    }
+    let upper = codec_id.to_ascii_uppercase();
+    upper.starts_with("S_HDMV/PGS") || upper == "S_VOBSUB"
+}
+
+fn is_pgs_codec(codec_id: &str) -> bool {
+    codec_id.to_ascii_uppercase().starts_with("S_HDMV/PGS")
+}
+
+/// PGS emits multiple consecutive blocks per subtitle line (composition/palette/object/end)
+/// plus a clear-screen packet. Collapse bursts within 600ms into a single cue start.
+fn normalize_track_cues(codec_id: &str, cues: &mut Vec<(u64, u64)>) {
+    cues.sort_unstable();
+    cues.dedup();
+    if is_pgs_codec(codec_id) && cues.len() > 1 {
+        let mut filtered: Vec<(u64, u64)> = Vec::with_capacity(cues.len());
+        for &(s, e) in cues.iter() {
+            if let Some(last) = filtered.last() {
+                if s.saturating_sub(last.0) < 600 {
+                    continue;
+                }
+            }
+            filtered.push((s, e));
+        }
+        *cues = filtered;
+    }
 }
 
 fn read_ebml_id(buf: &[u8], pos: usize) -> Option<(u32, usize)> {
@@ -174,13 +203,13 @@ pub fn extract_mkv_subtitle_cues_from_bytes(buf: &[u8]) -> Vec<MkvSubtitleTrackC
 
     let mut result: Vec<MkvSubtitleTrackCues> = tracks
         .into_values()
-        .filter(|t| t.track_type == TRACK_TYPE_SUBTITLE && is_text_mkv_codec(&t.codec_id))
+        .filter(|t| t.track_type == TRACK_TYPE_SUBTITLE && is_supported_mkv_subtitle_codec(&t.codec_id))
         .filter_map(|t| {
             let mut cues = cues_by_track.remove(&t.track_number)?;
             if cues.is_empty() {
                 return None;
             }
-            cues.sort_unstable();
+            normalize_track_cues(&t.codec_id, &mut cues);
             Some(MkvSubtitleTrackCues {
                 track_number: t.track_number,
                 language: if t.language.is_empty() {
@@ -195,10 +224,11 @@ pub fn extract_mkv_subtitle_cues_from_bytes(buf: &[u8]) -> Vec<MkvSubtitleTrackC
         })
         .collect();
 
-    // Sort preferred reference tracks first: non-forced, English, Spanish, then most cues
+    // Sort preferred reference tracks first: non-forced, text over bitmap, English, Spanish, then most cues
     result.sort_by_key(|t| {
         let lang = t.language.to_ascii_lowercase();
         let forced_penalty = if t.is_forced { 10 } else { 0 };
+        let codec_rank = if is_text_mkv_codec(&t.codec_id) { 0 } else { 1 };
         let lang_rank = if lang.starts_with("en") {
             0
         } else if lang.starts_with("es") || lang.starts_with("sp") {
@@ -206,7 +236,7 @@ pub fn extract_mkv_subtitle_cues_from_bytes(buf: &[u8]) -> Vec<MkvSubtitleTrackC
         } else {
             2
         };
-        (forced_penalty, lang_rank, std::cmp::Reverse(t.cues.len()))
+        (forced_penalty, codec_rank, lang_rank, std::cmp::Reverse(t.cues.len()))
     });
 
     result
@@ -516,76 +546,338 @@ fn parse_block_header(slice: &[u8], cluster_ts: u64, timestamp_scale_ns: u64) ->
 fn is_target_subtitle_track(tracks: &HashMap<u64, TrackMeta>, track_num: u64) -> bool {
     tracks
         .get(&track_num)
-        .map(|t| t.track_type == TRACK_TYPE_SUBTITLE && is_text_mkv_codec(&t.codec_id))
+        .map(|t| t.track_type == TRACK_TYPE_SUBTITLE && is_supported_mkv_subtitle_codec(&t.codec_id))
         .unwrap_or(false)
 }
 
-/// Streams the initial portion of a local HTTP video proxy (`http://127.0.0.1:PORT/proxy/{hash}`)
-/// and extracts embedded MKV text subtitle cues in pure Rust without spawning `ffmpeg`.
-pub async fn extract_mkv_subtitle_cues_from_url(
+/// Scans an arbitrary mid-file byte slice (e.g. from an HTTP `Range` request) for Matroska
+/// `Cluster` headers (`0x1F 0x43 0xB6 0x75`) followed by `ClusterTimestamp` (`0xE7`),
+/// and extracts subtitle cues from all clusters found in the slice.
+fn extract_clusters_from_slice(
+    buf: &[u8],
+    timestamp_scale_ns: u64,
+    tracks: &HashMap<u64, TrackMeta>,
+    cues_by_track: &mut HashMap<u64, Vec<(u64, u64)>>,
+) {
+    if buf.len() < 16 {
+        return;
+    }
+    let mut pos = 0usize;
+    let len = buf.len();
+    while pos + 8 < len {
+        // Look for Cluster ID magic: 0x1F 0x43 0xB6 0x75
+        if buf[pos] == 0x1F
+            && buf[pos + 1] == 0x43
+            && buf[pos + 2] == 0xB6
+            && buf[pos + 3] == 0x75
+        {
+            if let Some((size, size_len, is_unknown)) = read_vint(buf, pos + 4) {
+                let data_start = pos + 4 + size_len;
+                // Validate that the first child inside this Cluster is ClusterTimestamp (0xE7)
+                // or Position (0xA7) or PrevSize (0xAB) to eliminate false magic matches
+                let valid_first_child = read_ebml_id(buf, data_start)
+                    .map(|(cid, _)| matches!(cid, ID_CLUSTER_TIMESTAMP | 0xA7 | 0xAB))
+                    .unwrap_or(false);
+                if valid_first_child {
+                    let data_end = if is_unknown {
+                        len
+                    } else {
+                        data_start.saturating_add(size as usize).min(len)
+                    };
+                    let cluster_end = parse_cluster(
+                        buf,
+                        data_start,
+                        data_end,
+                        is_unknown,
+                        timestamp_scale_ns,
+                        tracks,
+                        cues_by_track,
+                    );
+                    let next_pos = if is_unknown { cluster_end } else { data_end };
+                    pos = next_pos.max(pos + 4);
+                    continue;
+                }
+            }
+        }
+        pos += 1;
+    }
+}
+
+fn parse_content_range_total(header_val: Option<&str>) -> Option<u64> {
+    let val = header_val?;
+    let (_, total_str) = val.rsplit_once('/')?;
+    total_str.trim().parse::<u64>().ok()
+}
+
+async fn fetch_range_bytes(
     http_client: &reqwest::Client,
     proxy_url: &str,
     auth_token: Option<&str>,
-) -> Vec<MkvSubtitleTrackCues> {
-    let mut req = http_client.get(proxy_url);
+    start: u64,
+    end: u64,
+    timeout_secs: u64,
+) -> Option<(Vec<u8>, Option<u64>)> {
+    let mut req = http_client
+        .get(proxy_url)
+        .header("Range", format!("bytes={}-{}", start, end));
     if let Some(tok) = auth_token {
         req = req.header("Authorization", format!("Bearer {}", tok));
     }
 
-    let Ok(resp) = tokio::time::timeout(Duration::from_secs(6), req.send()).await else {
-        return Vec::new();
-    };
-    let Ok(resp) = resp else {
-        return Vec::new();
-    };
+    let resp = tokio::time::timeout(Duration::from_secs(timeout_secs), req.send())
+        .await
+        .ok()?
+        .ok()?;
     if !resp.status().is_success() {
-        return Vec::new();
+        return None;
     }
 
-    let mut stream = resp.bytes_stream();
-    let mut buf = Vec::with_capacity(2 * 1024 * 1024);
-    let mut next_check_at = INCREMENTAL_CHECK_STEP;
-    let mut early_result: Option<Vec<MkvSubtitleTrackCues>> = None;
+    let total_size = parse_content_range_total(
+        resp.headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+    )
+    .or_else(|| {
+        if start == 0 {
+            resp.headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+        } else {
+            None
+        }
+    });
 
-    let _ = tokio::time::timeout(Duration::from_secs(12), async {
+    let max_bytes = (end.saturating_sub(start) + 1) as usize;
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::with_capacity(max_bytes.min(4 * 1024 * 1024));
+
+    let _ = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
         while let Some(Ok(chunk)) = stream.next().await {
-            if buf.is_empty() && chunk.len() >= 4 && &chunk[0..4] != &[0x1A, 0x45, 0xDF, 0xA3] {
-                // Not an MKV/WebM container (e.g. MP4) — abort immediately
+            if start == 0 && buf.is_empty() && chunk.len() >= 4 && &chunk[0..4] != &[0x1A, 0x45, 0xDF, 0xA3] {
                 buf.clear();
                 break;
             }
-            let remaining = MAX_SCAN_BYTES.saturating_sub(buf.len());
+            let remaining = max_bytes.saturating_sub(buf.len());
             if remaining == 0 {
                 break;
             }
             let take = chunk.len().min(remaining);
             buf.extend_from_slice(&chunk[..take]);
-            if buf.len() >= next_check_at {
-                let parsed = extract_mkv_subtitle_cues_from_bytes(&buf);
-                if parsed.iter().any(|t| t.cues.len() >= EARLY_STOP_CUES) {
-                    early_result = Some(parsed);
-                    break;
-                }
-                next_check_at = buf.len().saturating_add(INCREMENTAL_CHECK_STEP);
-            }
-            if buf.len() >= MAX_SCAN_BYTES {
+            if buf.len() >= max_bytes {
                 break;
             }
         }
     })
     .await;
 
-    if let Some(res) = early_result {
-        return res;
+    if buf.is_empty() {
+        None
+    } else {
+        Some((buf, total_size))
     }
+}
 
-    if buf.len() < 64 {
+/// Extracts embedded MKV text subtitle cues directly from a local HTTP video proxy
+/// (`http://127.0.0.1:PORT/proxy/{hash}`) using compact HTTP `Range` sampling:
+/// 1. Reads the first 2 MB for EBML `Info` + `Tracks` (+ early clusters).
+/// 2. Samples up to three 4 MB slices across the file (15%, 35%, 55%) to skip studio logos/intros
+///    and collect real dialogue cues spanning the whole video while using <= 4 MB RAM at a time.
+pub async fn extract_mkv_subtitle_cues_from_url(
+    http_client: &reqwest::Client,
+    proxy_url: &str,
+    auth_token: Option<&str>,
+) -> Vec<MkvSubtitleTrackCues> {
+    let Some((header_buf, total_size)) = fetch_range_bytes(
+        http_client,
+        proxy_url,
+        auth_token,
+        0,
+        HEADER_SCAN_BYTES - 1,
+        10,
+    )
+    .await
+    else {
+        warn!("[MKV/AutoSync] Failed to fetch initial 2MB header from {}", proxy_url);
+        return Vec::new();
+    };
+
+    if header_buf.len() < 16 || &header_buf[0..4] != &[0x1A, 0x45, 0xDF, 0xA3] {
+        info!(
+            "[MKV/AutoSync] Not a Matroska/EBML stream (first bytes={:02X?}, len={})",
+            &header_buf[..header_buf.len().min(4)],
+            header_buf.len()
+        );
         return Vec::new();
     }
 
-    tokio::task::spawn_blocking(move || extract_mkv_subtitle_cues_from_bytes(&buf))
-        .await
-        .unwrap_or_default()
+    let mut timestamp_scale_ns: u64 = DEFAULT_TIMESTAMP_SCALE_NS;
+    let mut tracks: HashMap<u64, TrackMeta> = HashMap::new();
+    let mut cues_by_track: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+
+    // Parse EBML header + Info + Tracks + any initial clusters from first 2 MB
+    let mut pos = 0usize;
+    let len = header_buf.len();
+    while pos < len {
+        let Some((id, id_len)) = read_ebml_id(&header_buf, pos) else {
+            break;
+        };
+        let Some((size, size_len, is_unknown)) = read_vint(&header_buf, pos + id_len) else {
+            break;
+        };
+        let data_start = pos + id_len + size_len;
+        let data_end = if is_unknown {
+            len
+        } else {
+            data_start.saturating_add(size as usize).min(len)
+        };
+        match id {
+            ID_EBML => pos = data_end,
+            ID_SEGMENT => {
+                parse_segment(
+                    &header_buf,
+                    data_start,
+                    data_end,
+                    &mut timestamp_scale_ns,
+                    &mut tracks,
+                    &mut cues_by_track,
+                );
+                break;
+            }
+            _ => {
+                if data_end <= pos {
+                    break;
+                }
+                pos = data_end;
+            }
+        }
+    }
+    drop(header_buf);
+
+    let sub_tracks_found: Vec<String> = tracks
+        .values()
+        .filter(|t| t.track_type == TRACK_TYPE_SUBTITLE)
+        .map(|t| format!("#{}({}:{})", t.track_number, t.language, t.codec_id))
+        .collect();
+    let has_supported_subs = tracks
+        .values()
+        .any(|t| t.track_type == TRACK_TYPE_SUBTITLE && is_supported_mkv_subtitle_codec(&t.codec_id));
+    if !has_supported_subs {
+        info!(
+            "[MKV/AutoSync] No supported embedded subtitle tracks in MKV header (total tracks={}, sub tracks={:?})",
+            tracks.len(),
+            sub_tracks_found
+        );
+        return Vec::new();
+    }
+
+    // Sample 3 slices in PARALLEL so slow P2P pieces don't stall sequentially:
+    // 1. Early slice (2MB..6MB): usually already buffered by sequential playback!
+    // 2. 15% and 35% of the file: skip opening logos/credits and span real dialogue.
+    if let Some(total) = total_size {
+        if total > HEADER_SCAN_BYTES + 256 * 1024 {
+            let early_start = HEADER_SCAN_BYTES;
+            let early_end = (early_start + EARLY_SLICE_BYTES - 1).min(total - 1);
+
+            let p15_start = ((total * 15) / 100).max(early_end + 1);
+            let p35_start = ((total * 35) / 100).max(p15_start.saturating_add(SLICE_SCAN_BYTES));
+
+            let f_early = fetch_range_bytes(http_client, proxy_url, auth_token, early_start, early_end, 10);
+            let f_p15 = async {
+                if p15_start < total {
+                    let end = (p15_start + SLICE_SCAN_BYTES - 1).min(total - 1);
+                    fetch_range_bytes(http_client, proxy_url, auth_token, p15_start, end, 10).await
+                } else {
+                    None
+                }
+            };
+            let f_p35 = async {
+                if p35_start < total {
+                    let end = (p35_start + SLICE_SCAN_BYTES - 1).min(total - 1);
+                    fetch_range_bytes(http_client, proxy_url, auth_token, p35_start, end, 10).await
+                } else {
+                    None
+                }
+            };
+
+            let (r_early, r_p15, r_p35) = tokio::join!(f_early, f_p15, f_p35);
+            for slice_opt in [r_early, r_p15, r_p35] {
+                if let Some((slice_buf, _)) = slice_opt {
+                    extract_clusters_from_slice(
+                        &slice_buf,
+                        timestamp_scale_ns,
+                        &tracks,
+                        &mut cues_by_track,
+                    );
+                }
+            }
+
+            // If still short on cues (< 12), try one fallback slice at 55%
+            let max_cues = cues_by_track.values().map(|v| v.len()).max().unwrap_or(0);
+            if max_cues < 12 {
+                let p55_start = ((total * 55) / 100).max(HEADER_SCAN_BYTES);
+                if p55_start < total {
+                    let end = (p55_start + SLICE_SCAN_BYTES - 1).min(total - 1);
+                    if let Some((slice_buf, _)) =
+                        fetch_range_bytes(http_client, proxy_url, auth_token, p55_start, end, 7).await
+                    {
+                        extract_clusters_from_slice(
+                            &slice_buf,
+                            timestamp_scale_ns,
+                            &tracks,
+                            &mut cues_by_track,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut result: Vec<MkvSubtitleTrackCues> = tracks
+        .into_values()
+        .filter(|t| t.track_type == TRACK_TYPE_SUBTITLE && is_supported_mkv_subtitle_codec(&t.codec_id))
+        .filter_map(|t| {
+            let mut cues = cues_by_track.remove(&t.track_number)?;
+            if cues.is_empty() {
+                return None;
+            }
+            normalize_track_cues(&t.codec_id, &mut cues);
+            Some(MkvSubtitleTrackCues {
+                track_number: t.track_number,
+                language: if t.language.is_empty() {
+                    "und".to_string()
+                } else {
+                    t.language
+                },
+                codec_id: t.codec_id,
+                is_forced: t.is_forced,
+                cues,
+            })
+        })
+        .collect();
+
+    result.sort_by_key(|t| {
+        let lang = t.language.to_ascii_lowercase();
+        let forced_penalty = if t.is_forced { 10 } else { 0 };
+        let codec_rank = if is_text_mkv_codec(&t.codec_id) { 0 } else { 1 };
+        let lang_rank = if lang.starts_with("en") {
+            0
+        } else if lang.starts_with("es") || lang.starts_with("sp") {
+            1
+        } else {
+            2
+        };
+        (forced_penalty, codec_rank, lang_rank, std::cmp::Reverse(t.cues.len()))
+    });
+
+    info!(
+        "[MKV/AutoSync] Extracted {} reference tracks from MKV (sub tracks={:?}, best cues={})",
+        result.len(),
+        sub_tracks_found,
+        result.first().map(|r| r.cues.len()).unwrap_or(0)
+    );
+
+    result
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 decco-core = { path = "../decco-core" }
+librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
 tokio.workspace = true
 reqwest.workspace = true
 serde.workspace = true
