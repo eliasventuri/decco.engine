@@ -34,9 +34,10 @@ const TRACK_TYPE_SUBTITLE: u64 = 17;
 const DEFAULT_TIMESTAMP_SCALE_NS: u64 = 1_000_000; // 1 ms
 const DEFAULT_CUE_DURATION_MS: u64 = 2_000;
 const HEADER_SCAN_BYTES: u64 = 2 * 1024 * 1024; // 2 MB for EBML + Info + Tracks
-const SLICE_SCAN_BYTES: u64 = 3 * 1024 * 1024;  // 3 MB per Range sample (fast over P2P, low RAM on Android TV)
-const EARLY_SLICE_BYTES: u64 = 4 * 1024 * 1024; // 4 MB right after header (usually already buffered by player)
+const SLICE_SCAN_BYTES: u64 = 5 * 1024 * 1024;  // 5 MB per Range sample (catches large 1080p/4K clusters)
+const EARLY_SLICE_BYTES: u64 = 6 * 1024 * 1024; // 6 MB right after header (usually already buffered by player)
 const TARGET_CUES_PER_TRACK: usize = 160;
+const OPENSUBS_HASH_CHUNK: u64 = 65_536;        // 64 KB head + 64 KB tail for standard OpenSubtitles 64-bit hash
 
 #[derive(Debug, Clone)]
 pub struct MkvSubtitleTrackCues {
@@ -616,6 +617,7 @@ async fn fetch_range_bytes(
     start: u64,
     end: u64,
     timeout_secs: u64,
+    require_ebml_magic: bool,
 ) -> Option<(Vec<u8>, Option<u64>)> {
     let mut req = http_client
         .get(proxy_url)
@@ -654,7 +656,12 @@ async fn fetch_range_bytes(
 
     let _ = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
         while let Some(Ok(chunk)) = stream.next().await {
-            if start == 0 && buf.is_empty() && chunk.len() >= 4 && &chunk[0..4] != &[0x1A, 0x45, 0xDF, 0xA3] {
+            if require_ebml_magic
+                && start == 0
+                && buf.is_empty()
+                && chunk.len() >= 4
+                && &chunk[0..4] != &[0x1A, 0x45, 0xDF, 0xA3]
+            {
                 buf.clear();
                 break;
             }
@@ -695,6 +702,7 @@ pub async fn extract_mkv_subtitle_cues_from_url(
         0,
         HEADER_SCAN_BYTES - 1,
         10,
+        true,
     )
     .await
     else {
@@ -754,6 +762,42 @@ pub async fn extract_mkv_subtitle_cues_from_url(
     }
     drop(header_buf);
 
+    // If Tracks was placed at the end of the MKV (valid in Matroska, common in some muxers), scan the tail 512 KB
+    if tracks.is_empty() {
+        if let Some(total) = total_size {
+            if total > HEADER_SCAN_BYTES {
+                let tail_len = (512 * 1024u64).min(total);
+                let tail_start = total - tail_len;
+                if let Some((tail_buf, _)) =
+                    fetch_range_bytes(http_client, proxy_url, auth_token, tail_start, total - 1, 6, false).await
+                {
+                    let mut p = 0usize;
+                    while p + 4 < tail_buf.len() {
+                        if tail_buf[p] == 0x16
+                            && tail_buf[p + 1] == 0x54
+                            && tail_buf[p + 2] == 0xAE
+                            && tail_buf[p + 3] == 0x6B
+                        {
+                            if let Some((sz, sz_len, is_unk)) = read_vint(&tail_buf, p + 4) {
+                                let ds = p + 4 + sz_len;
+                                let de = if is_unk {
+                                    tail_buf.len()
+                                } else {
+                                    ds.saturating_add(sz as usize).min(tail_buf.len())
+                                };
+                                parse_tracks(&tail_buf, ds, de, &mut tracks);
+                                if !tracks.is_empty() {
+                                    break;
+                                }
+                            }
+                        }
+                        p += 1;
+                    }
+                }
+            }
+        }
+    }
+
     let sub_tracks_found: Vec<String> = tracks
         .values()
         .filter(|t| t.track_type == TRACK_TYPE_SUBTITLE)
@@ -782,11 +826,11 @@ pub async fn extract_mkv_subtitle_cues_from_url(
             let p15_start = ((total * 15) / 100).max(early_end + 1);
             let p35_start = ((total * 35) / 100).max(p15_start.saturating_add(SLICE_SCAN_BYTES));
 
-            let f_early = fetch_range_bytes(http_client, proxy_url, auth_token, early_start, early_end, 10);
+            let f_early = fetch_range_bytes(http_client, proxy_url, auth_token, early_start, early_end, 10, false);
             let f_p15 = async {
                 if p15_start < total {
                     let end = (p15_start + SLICE_SCAN_BYTES - 1).min(total - 1);
-                    fetch_range_bytes(http_client, proxy_url, auth_token, p15_start, end, 10).await
+                    fetch_range_bytes(http_client, proxy_url, auth_token, p15_start, end, 10, false).await
                 } else {
                     None
                 }
@@ -794,7 +838,7 @@ pub async fn extract_mkv_subtitle_cues_from_url(
             let f_p35 = async {
                 if p35_start < total {
                     let end = (p35_start + SLICE_SCAN_BYTES - 1).min(total - 1);
-                    fetch_range_bytes(http_client, proxy_url, auth_token, p35_start, end, 10).await
+                    fetch_range_bytes(http_client, proxy_url, auth_token, p35_start, end, 10, false).await
                 } else {
                     None
                 }
@@ -819,7 +863,7 @@ pub async fn extract_mkv_subtitle_cues_from_url(
                 if p55_start < total {
                     let end = (p55_start + SLICE_SCAN_BYTES - 1).min(total - 1);
                     if let Some((slice_buf, _)) =
-                        fetch_range_bytes(http_client, proxy_url, auth_token, p55_start, end, 7).await
+                        fetch_range_bytes(http_client, proxy_url, auth_token, p55_start, end, 7, false).await
                     {
                         extract_clusters_from_slice(
                             &slice_buf,
@@ -878,6 +922,79 @@ pub async fn extract_mkv_subtitle_cues_from_url(
     );
 
     result
+}
+
+/// Computes the standard OpenSubtitles 64-bit moviehash from the first 64 KB,
+/// last 64 KB, and exact total byte size of a video file.
+/// Works on ANY container (MKV, MP4, AVI, WebM) regardless of embedded subtitle tracks.
+pub fn compute_opensubtitles_hash_from_chunks(
+    head_64k: &[u8],
+    tail_64k: &[u8],
+    file_size: u64,
+) -> Option<String> {
+    if file_size < OPENSUBS_HASH_CHUNK * 2
+        || head_64k.len() < OPENSUBS_HASH_CHUNK as usize
+        || tail_64k.len() < OPENSUBS_HASH_CHUNK as usize
+    {
+        return None;
+    }
+    let mut hash: u64 = file_size;
+    for chunk in head_64k[..OPENSUBS_HASH_CHUNK as usize].chunks_exact(8) {
+        let val = u64::from_le_bytes(chunk.try_into().ok()?);
+        hash = hash.wrapping_add(val);
+    }
+    for chunk in tail_64k[..OPENSUBS_HASH_CHUNK as usize].chunks_exact(8) {
+        let val = u64::from_le_bytes(chunk.try_into().ok()?);
+        hash = hash.wrapping_add(val);
+    }
+    Some(format!("{:016x}", hash))
+}
+
+/// Fetches the first 64 KB and last 64 KB of the active proxy stream in parallel
+/// and returns `(opensubtitles_hash_hex, total_file_size)`.
+pub async fn compute_opensubtitles_hash_from_url(
+    http_client: &reqwest::Client,
+    proxy_url: &str,
+    auth_token: Option<&str>,
+) -> Option<(String, u64)> {
+    // 1. Fetch first 64 KB (already cached at playback start) to get head bytes + total file size
+    let (head_buf, total_opt) = fetch_range_bytes(
+        http_client,
+        proxy_url,
+        auth_token,
+        0,
+        OPENSUBS_HASH_CHUNK - 1,
+        6,
+        false,
+    )
+    .await?;
+    let total_size = total_opt?;
+    if total_size < OPENSUBS_HASH_CHUNK * 2 || head_buf.len() < OPENSUBS_HASH_CHUNK as usize {
+        return None;
+    }
+
+    // 2. Fetch last 64 KB (usually already prioritized by MKV/MP4 moov/cues players)
+    let tail_start = total_size - OPENSUBS_HASH_CHUNK;
+    let (tail_buf, _) = fetch_range_bytes(
+        http_client,
+        proxy_url,
+        auth_token,
+        tail_start,
+        total_size - 1,
+        8,
+        false,
+    )
+    .await?;
+    if tail_buf.len() < OPENSUBS_HASH_CHUNK as usize {
+        return None;
+    }
+
+    let hash_hex = compute_opensubtitles_hash_from_chunks(&head_buf, &tail_buf, total_size)?;
+    info!(
+        "[AutoSync/OSHash] Computed OpenSubtitles videoHash={} (size={})",
+        hash_hex, total_size
+    );
+    Some((hash_hex, total_size))
 }
 
 #[cfg(test)]
@@ -964,5 +1081,16 @@ mod tests {
         let reference = ReferenceTrack::from_cues(&extracted[0].cues).expect("reference");
         let aligned = align_cues(&[reference], &shifted_ext).expect("aligned");
         assert_eq!(aligned.offset_ms, 2_750);
+    }
+
+    #[test]
+    fn test_compute_opensubtitles_hash_from_chunks() {
+        let mut head = vec![0u8; 65_536];
+        let mut tail = vec![0u8; 65_536];
+        head[0..8].copy_from_slice(&1u64.to_le_bytes());
+        tail[0..8].copy_from_slice(&2u64.to_le_bytes());
+        let file_size = 1_000_000u64;
+        let hash = compute_opensubtitles_hash_from_chunks(&head, &tail, file_size).expect("hash");
+        assert_eq!(hash, format!("{:016x}", file_size + 3));
     }
 }

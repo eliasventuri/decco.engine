@@ -437,16 +437,19 @@ pub async fn spawn_hls_segment_transcoder(
 }
 
 /// Spawns an FFmpeg process to extract embedded subtitle `track_index` as WebVTT (`text/vtt`)
-pub async fn spawn_subtitle_extractor(proxy_url: &str, track_index: usize) -> anyhow::Result<Child> {
-    info!("[Subtitles] Extracting track {} from {}", track_index, proxy_url);
+pub async fn spawn_subtitle_extractor(source: &str, track_index: usize) -> anyhow::Result<Child> {
+    info!("[Subtitles] Extracting track {} from {}", track_index, source);
 
     let mut cmd = hidden_command("ffmpeg");
+    let is_http = source.starts_with("http://") || source.starts_with("https://");
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    if is_http {
+        // Prevent FFmpeg from seeking to the end of an uncached streaming MKV for Cues
+        cmd.args(["-seekable", "0"]);
+    }
     cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
         "-i",
-        proxy_url,
+        source,
         "-map",
         &format!("0:s:{}", track_index),
         "-c:s",

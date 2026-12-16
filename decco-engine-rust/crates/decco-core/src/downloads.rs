@@ -549,11 +549,64 @@ impl DownloadsManager {
 
     /// Returns the active streaming hash if `auto_pause_on_playback` is enabled and a real-time
     /// stream is currently active (even while connecting/waiting for seeds).
+    /// Automatically clears stale `active_streaming_hash` entries when a player closed without
+    /// calling `/stop` (or the stream is already paused/seeding/mock) so downloads never stay
+    /// stuck in `"queued"` forever.
     fn active_blocking_stream_hash(&self) -> Option<String> {
         if !self.db.read().settings.auto_pause_on_playback {
             return None;
         }
-        self.torrent_mgr.active_streaming_hash.read().clone()
+        let stream_hash = self.torrent_mgr.active_streaming_hash.read().clone()?;
+
+        // Never mark a stream stale while at least one /proxy HTTP stream is actively open.
+        if self
+            .torrent_mgr
+            .active_proxy_streams
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+        {
+            return Some(stream_hash);
+        }
+
+        let stale_reason: Option<&'static str> = {
+            let engines = self.torrent_mgr.active_engines.read();
+            match engines.get(&stream_hash) {
+                Some(eng)
+                    if eng.is_mock || eng.status == "paused" || eng.status == "seeding" =>
+                {
+                    Some("stream engine is paused/seeding/local")
+                }
+                Some(eng) if eng.progress >= 1.0 && eng.download_speed_bytes == 0 => {
+                    if self.torrent_mgr.is_stream_activity_stale(60_000) {
+                        Some("completed stream has been idle for >60s")
+                    } else {
+                        None
+                    }
+                }
+                _ => {
+                    if self.torrent_mgr.is_stream_activity_stale(180_000) {
+                        Some("stream has been idle for >180s without /stop")
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+
+        if let Some(reason) = stale_reason {
+            info!(
+                "[Downloads] Clearing stale active stream ({}): {}; unblocking download queue.",
+                &stream_hash[..stream_hash.len().min(12)],
+                reason
+            );
+            let mut active_stream = self.torrent_mgr.active_streaming_hash.write();
+            if active_stream.as_deref() == Some(stream_hash.as_str()) {
+                *active_stream = None;
+            }
+            return None;
+        }
+
+        Some(stream_hash)
     }
 
     /// Starts queued downloads up to `settings.max_concurrent` (at most 1 active episode per torrent pack
@@ -2318,6 +2371,63 @@ mod tests {
         *mgr.torrent_mgr.active_streaming_hash.write() = None;
         mgr.pump_download_queue();
         assert!(mgr.active_downloads.read().contains_key(&b.id));
+    }
+
+    #[tokio::test]
+    async fn stale_active_stream_is_cleared_and_resume_all_starts_queued_downloads() {
+        let mgr = make_test_manager(1);
+
+        let a = mgr.start_download("aaaa111111111111111111111111111111111111", "East of Eden", "tt21097264", 1, 4, Some(3), false);
+        let b = mgr.start_download("aaaa111111111111111111111111111111111111", "East of Eden", "tt21097264", 1, 5, Some(4), false);
+
+        // Simulate a stream that started and auto-paused downloads, then player closed without /stop
+        let stream_hash = "c504077c0a470c0ff7b5ee8577fc58cfb07d5f5b";
+        mgr.pause_competing_streams_and_downloads(stream_hash, None);
+        assert!(mgr.active_downloads.read().is_empty());
+
+        // Simulate stream inactivity > 3 minutes (stale)
+        mgr.torrent_mgr
+            .last_stream_activity_ms
+            .store(now_ms().saturating_sub(200_000), std::sync::atomic::Ordering::Relaxed);
+
+        // User clicks Resume All -> stale stream must be cleared and S01E04 must start (S01E05 stays queued)
+        mgr.resume_all_downloads();
+        assert!(mgr.torrent_mgr.active_streaming_hash.read().is_none());
+        assert!(mgr.active_downloads.read().contains_key(&a.id));
+        assert!(!mgr.active_downloads.read().contains_key(&b.id));
+    }
+
+    #[tokio::test]
+    async fn active_proxy_stream_prevents_false_stale_clearing_during_long_playback() {
+        let mgr = make_test_manager(1);
+
+        let a = mgr.start_download("aaaa111111111111111111111111111111111111", "Movie A", "tt0001", 0, 0, None, false);
+        let stream_hash = "c504077c0a470c0ff7b5ee8577fc58cfb07d5f5b";
+        mgr.pause_competing_streams_and_downloads(stream_hash, None);
+
+        // Simulate > 5 minutes since initial request, BUT an active /proxy stream connection is open
+        mgr.torrent_mgr
+            .last_stream_activity_ms
+            .store(now_ms().saturating_sub(320_000), std::sync::atomic::Ordering::Relaxed);
+        mgr.torrent_mgr
+            .active_proxy_streams
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+
+        // Must NOT clear active_streaming_hash or start queued downloads while playing
+        mgr.resume_all_downloads();
+        assert_eq!(
+            mgr.torrent_mgr.active_streaming_hash.read().as_deref(),
+            Some(stream_hash)
+        );
+        assert!(!mgr.active_downloads.read().contains_key(&a.id));
+
+        // Once the HTTP proxy stream closes (active_proxy_streams -> 0), stale stream clears & queue resumes
+        mgr.torrent_mgr
+            .active_proxy_streams
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        mgr.pump_download_queue();
+        assert!(mgr.torrent_mgr.active_streaming_hash.read().is_none());
+        assert!(mgr.active_downloads.read().contains_key(&a.id));
     }
 }
 

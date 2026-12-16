@@ -2,7 +2,10 @@ use crate::cache::CacheManager;
 use crate::config::{find_exact_video_file, get_download_id, get_video_content_type};
 use crate::downloads::DownloadsManager;
 use crate::live_proxy::{handle_live_proxy, LiveProxyQuery};
-use crate::mkv_subtitles::extract_mkv_subtitle_cues_from_url;
+use crate::mkv_chapters::{extract_mkv_chapters_from_file, extract_mkv_chapters_from_url};
+use crate::mkv_subtitles::{
+    compute_opensubtitles_hash_from_url, extract_mkv_subtitle_cues_from_url,
+};
 use crate::subtitle_sync::{
     align_cues, decode_subtitle_bytes, parse_subtitle_cues, ReferenceTrack,
 };
@@ -275,6 +278,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/hls/:hash/:file", get(handle_hls_route))
         .route("/subtitles/proxy", get(handle_subtitle_proxy))
         .route("/subtitles/:hash", get(handle_list_subtitles))
+        .route("/chapters/:hash", get(handle_chapters))
         .route(
             "/subtitles/:hash/extract/:index",
             get(handle_extract_subtitle),
@@ -601,6 +605,7 @@ pub fn build_lan_router(state: AppState) -> Router {
         .route("/hls/:hash/:file", get(handle_hls_route))
         .route("/subtitles/proxy", get(handle_subtitle_proxy))
         .route("/subtitles/:hash", get(handle_list_subtitles))
+        .route("/chapters/:hash", get(handle_chapters))
         .route(
             "/subtitles/:hash/extract/:index",
             get(handle_extract_subtitle),
@@ -843,6 +848,7 @@ async fn handle_status(
     State(state): State<AppState>,
     AxumPath(hash): AxumPath<String>,
 ) -> impl IntoResponse {
+    state.torrent_mgr.touch_stream_activity_if_active(&hash);
     Json(state.torrent_mgr.get_status(&hash))
 }
 
@@ -851,6 +857,7 @@ async fn handle_status_events(
     AxumPath(hash): AxumPath<String>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
     let clean_hash = hash.trim().to_ascii_lowercase();
+    state.torrent_mgr.touch_stream_activity_if_active(&clean_hash);
     let initial_payload = serde_json::to_string(&state.torrent_mgr.get_status(&clean_hash))
         .unwrap_or_else(|_| "{}".to_string());
     let rx = state.torrent_mgr.status_tx.subscribe();
@@ -940,12 +947,35 @@ fn parse_range_header(range_header: &str, file_size: u64) -> Option<(u64, u64)> 
     Some((start, end))
 }
 
+struct ActiveProxyStreamGuard {
+    mgr: Arc<TorrentEngineManager>,
+}
+
+impl ActiveProxyStreamGuard {
+    fn enter(mgr: Arc<TorrentEngineManager>) -> Self {
+        mgr.active_proxy_streams
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        mgr.touch_stream_activity();
+        Self { mgr }
+    }
+}
+
+impl Drop for ActiveProxyStreamGuard {
+    fn drop(&mut self) {
+        self.mgr
+            .active_proxy_streams
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.mgr.touch_stream_activity();
+    }
+}
+
 /// Serves any `AsyncRead + AsyncSeek` stream with full HTTP 206 Partial Content / Range support
 async fn serve_reader_with_range<R>(
     mut reader: R,
     file_size: u64,
     content_type: &'static str,
     headers: &HeaderMap,
+    stream_guard: Option<ActiveProxyStreamGuard>,
 ) -> Response
 where
     R: AsyncRead + AsyncSeek + Unpin + Send + 'static,
@@ -976,6 +1006,9 @@ where
         let chunk_size = (end - start) + 1;
         let limited = reader.take(chunk_size);
         let stream = ReaderStream::with_capacity(limited, 64 * 1024);
+        let guarded = futures_util::stream::unfold((stream, stream_guard), |(mut s, g)| async move {
+            s.next().await.map(|item| (item, (s, g)))
+        });
 
         Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
@@ -983,16 +1016,19 @@ where
             .header("Accept-Ranges", "bytes")
             .header("Content-Length", chunk_size.to_string())
             .header("Content-Type", content_type)
-            .body(Body::from_stream(stream))
+            .body(Body::from_stream(guarded))
             .unwrap()
     } else {
         let stream = ReaderStream::with_capacity(reader, 64 * 1024);
+        let guarded = futures_util::stream::unfold((stream, stream_guard), |(mut s, g)| async move {
+            s.next().await.map(|item| (item, (s, g)))
+        });
         Response::builder()
             .status(StatusCode::OK)
             .header("Content-Length", file_size.to_string())
             .header("Accept-Ranges", "bytes")
             .header("Content-Type", content_type)
-            .body(Body::from_stream(stream))
+            .body(Body::from_stream(guarded))
             .unwrap()
     }
 }
@@ -1020,7 +1056,7 @@ async fn serve_file_with_range(
         .unwrap_or("video.mp4");
     let content_type = get_video_content_type(file_name);
 
-    serve_reader_with_range(file, file_size, content_type, headers).await
+    serve_reader_with_range(file, file_size, content_type, headers, None).await
 }
 
 async fn handle_proxy(
@@ -1031,6 +1067,7 @@ async fn handle_proxy(
 ) -> Response {
     let clean_hash = hash.trim().to_ascii_lowercase();
     state.torrent_mgr.cancel_stop_grace_timeout(&clean_hash);
+    state.torrent_mgr.touch_stream_activity_if_active(&clean_hash);
 
     // 1. Check active engine first so a completed episode in a season pack doesn't shadow
     //    streaming a different episode from the same torrent hash.
@@ -1116,28 +1153,50 @@ async fn handle_proxy(
         let mut rehydrated = false;
         for attempt in 0..24 {
             if let Some(torrent_stream) = state.torrent_mgr.open_stream_for_hash(&clean_hash).await {
-                return serve_reader_with_range(torrent_stream, vf.length, content_type, &headers).await;
+                let guard = ActiveProxyStreamGuard::enter(Arc::clone(&state.torrent_mgr));
+                return serve_reader_with_range(
+                    torrent_stream,
+                    vf.length,
+                    content_type,
+                    &headers,
+                    Some(guard),
+                )
+                .await;
             }
-            let (is_mock_now, is_user_paused) = state
+            let (is_mock_now, is_user_paused, req_file_idx, req_season, req_episode) = state
                 .torrent_mgr
                 .active_engines
                 .read()
                 .get(&clean_hash)
-                .map(|e| (e.is_mock, e.status == "paused"))
-                .unwrap_or((false, false));
+                .map(|e| {
+                    (
+                        e.is_mock,
+                        e.status == "paused",
+                        e.requested_file_idx,
+                        e.requested_season,
+                        e.requested_episode,
+                    )
+                })
+                .unwrap_or((false, false, None, None, None));
             if is_mock_now {
                 break;
             }
-            // If handle disappeared mid-playback (e.g. session reset/eviction), rehydrate once
+            // If handle disappeared mid-playback (e.g. session reset/eviction), remove the stale
+            // active_engines shell when the rqbit handle is missing so start_or_get_engine actually
+            // re-adds the torrent handle instead of returning the stale entry as a no-op.
             if attempt == 5 && !rehydrated && !is_user_paused {
                 rehydrated = true;
+                let missing_handle = !state.torrent_mgr.rqbit_handles.read().contains_key(&clean_hash);
                 warn!(
-                    "[Proxy] open_stream_for_hash({}) still unavailable after 5 attempts; rehydrating engine",
-                    clean_hash
+                    "[Proxy] open_stream_for_hash({}) still unavailable after 5 attempts (missing_handle={}); rehydrating engine",
+                    clean_hash, missing_handle
                 );
+                if missing_handle {
+                    state.torrent_mgr.active_engines.write().remove(&clean_hash);
+                }
                 let _ = state
                     .torrent_mgr
-                    .start_or_get_engine(&clean_hash, None, None, None, None)
+                    .start_or_get_engine(&clean_hash, req_file_idx, req_season, req_episode, None)
                     .await;
             }
             if attempt < 23 {
@@ -1146,16 +1205,21 @@ async fn handle_proxy(
         }
     }
 
-    // Only fall back to direct disk read for mock (already-completed local) engines.
-    // For active P2P torrents, reading a preallocated sparse file directly would serve raw zeroes.
-    let is_mock_engine = state
+    // Fall back to direct disk read for mock (already-completed local) engines OR fully downloaded
+    // torrents (progress >= 1.0) whose verified file is already complete on disk.
+    // For incomplete P2P torrents, reading a preallocated sparse file directly would serve raw zeroes.
+    let can_serve_disk = state
         .torrent_mgr
         .active_engines
         .read()
         .get(&clean_hash)
-        .map(|e| e.is_mock)
-        .unwrap_or(false);
-    if !is_mock_engine {
+        .map(|e| e.is_mock || e.progress >= 1.0)
+        .unwrap_or(false)
+        && vf.path.is_file()
+        && std::fs::metadata(&vf.path)
+            .map(|m| m.len() >= vf.length)
+            .unwrap_or(false);
+    if !can_serve_disk {
         warn!("[Proxy] Returning 503 for {} after retries exhausted", clean_hash);
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1175,6 +1239,7 @@ async fn handle_hls_route(
 ) -> Response {
     let clean_hash = hash.trim().to_ascii_lowercase();
     state.torrent_mgr.cancel_stop_grace_timeout(&clean_hash);
+    state.torrent_mgr.touch_stream_activity_if_active(&clean_hash);
 
     if file == "index.m3u8" {
         let existing_opt = state
@@ -1267,6 +1332,71 @@ async fn handle_hls_route(
     }
 }
 
+#[derive(Deserialize)]
+struct ChaptersQuery {
+    #[serde(rename = "durationMs")]
+    duration_ms: Option<u64>,
+}
+
+async fn handle_chapters(
+    State(state): State<AppState>,
+    AxumPath(hash): AxumPath<String>,
+    Query(query): Query<ChaptersQuery>,
+) -> Response {
+    let clean_hash = hash.trim().to_ascii_lowercase();
+    let local_complete_path: Option<std::path::PathBuf> = {
+        let guard = state.torrent_mgr.active_engines.read();
+        let Some(eng) = guard.get(&clean_hash) else {
+            return Json(crate::mkv_chapters::ChaptersResult {
+                source: "engine-not-found".to_string(),
+                ..Default::default()
+            })
+            .into_response();
+        };
+        let Some(vf) = eng.video_file.as_ref() else {
+            return Json(crate::mkv_chapters::ChaptersResult {
+                source: "video-not-found".to_string(),
+                ..Default::default()
+            })
+            .into_response();
+        };
+        if (eng.is_mock || eng.progress >= 1.0) && vf.path.is_file() {
+            Some(vf.path.clone())
+        } else {
+            None
+        }
+    };
+
+    if let Some(path) = local_complete_path {
+        let dur_ms = query.duration_ms;
+        let res = tokio::task::spawn_blocking(move || {
+            extract_mkv_chapters_from_file(&path, dur_ms)
+        })
+        .await
+        .unwrap_or_default();
+        return Json(res).into_response();
+    }
+
+    let port = *state.torrent_mgr.primary_port.read();
+    let proxy_url = format!("http://127.0.0.1:{}/proxy/{}", port, clean_hash);
+    let res = tokio::time::timeout(
+        Duration::from_secs(7),
+        extract_mkv_chapters_from_url(
+            &state.http_client,
+            &proxy_url,
+            state.auth_token.as_deref(),
+            query.duration_ms,
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| crate::mkv_chapters::ChaptersResult {
+        source: "timeout".to_string(),
+        ..Default::default()
+    });
+
+    Json(res).into_response()
+}
+
 async fn handle_list_subtitles(
     State(state): State<AppState>,
     AxumPath(hash): AxumPath<String>,
@@ -1357,26 +1487,33 @@ async fn handle_extract_subtitle(
     AxumPath((hash, index)): AxumPath<(String, usize)>,
 ) -> Response {
     let clean_hash = hash.trim().to_ascii_lowercase();
-    let has_video = state
-        .torrent_mgr
-        .active_engines
-        .read()
-        .get(&clean_hash)
-        .and_then(|e| e.video_file.as_ref())
-        .is_some();
+    let video_info = {
+        let guard = state.torrent_mgr.active_engines.read();
+        guard.get(&clean_hash).and_then(|e| {
+            e.video_file.as_ref().map(|vf| {
+                let local_complete =
+                    (e.is_mock || e.progress >= 1.0) && vf.path.is_file();
+                (local_complete, vf.path.clone())
+            })
+        })
+    };
 
-    if !has_video {
+    let Some((local_complete, local_path)) = video_info else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Engine or video file not found" })),
         )
             .into_response();
-    }
+    };
 
-    let port = *state.torrent_mgr.primary_port.read();
-    let proxy_url = format!("http://127.0.0.1:{}/proxy/{}", port, clean_hash);
+    let source = if local_complete {
+        local_path.to_string_lossy().to_string()
+    } else {
+        let port = *state.torrent_mgr.primary_port.read();
+        format!("http://127.0.0.1:{}/proxy/{}", port, clean_hash)
+    };
 
-    match spawn_subtitle_extractor(&proxy_url, index).await {
+    match spawn_subtitle_extractor(&source, index).await {
         Ok(mut child) => {
             let Some(stdout) = child.stdout.take() else {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -1501,6 +1638,201 @@ struct AutoSyncRequest {
     candidates: Vec<AutoSyncCandidateInput>,
     #[serde(default)]
     reference_track_index: Option<usize>,
+    #[serde(default)]
+    imdb_id: Option<String>,
+    #[serde(default)]
+    season: Option<u32>,
+    #[serde(default)]
+    episode: Option<u32>,
+    #[serde(default)]
+    language: Option<String>,
+}
+
+fn norm_sub_lang_key(lang: &str) -> &'static str {
+    let l = lang.trim().to_ascii_lowercase();
+    match l.as_str() {
+        "spa" | "es" | "es-es" | "es-419" | "es-mx" | "spl" => "es",
+        "eng" | "en" | "en-us" | "en-gb" => "en",
+        "por" | "pt" | "pob" | "pb" | "pt-br" => "pt",
+        "fre" | "fra" | "fr" => "fr",
+        "ita" | "it" => "it",
+        "ger" | "deu" | "de" => "de",
+        _ => "",
+    }
+}
+
+/// Layer 2 (universal, works on MP4 & MKVs without embedded subtitles):
+/// Queries OpenSubtitles v3 Stremio addon using the exact 64-bit OpenSubtitles videoHash + videoSize.
+/// Returns either a direct hash-matched subtitle in `target_lang`, or a hash-matched reference track
+/// (e.g. English) whose cues can align the user's external candidates.
+async fn fetch_opensubtitles_hash_reference(
+    http_client: &reqwest::Client,
+    proxy_url: &str,
+    auth_token: Option<&str>,
+    imdb_id: &str,
+    season: Option<u32>,
+    episode: Option<u32>,
+    target_lang: &str,
+    video_file_name: &str,
+) -> (Option<(String, String)>, Vec<ReferenceTrack>, Option<String>) {
+    let clean_imdb = imdb_id.trim();
+    if !clean_imdb.starts_with("tt") {
+        return (None, Vec::new(), None);
+    }
+    let Some((os_hash, file_size)) =
+        compute_opensubtitles_hash_from_url(http_client, proxy_url, auth_token).await
+    else {
+        return (None, Vec::new(), None);
+    };
+
+    let (media_type, query_id) = match (season, episode) {
+        (Some(s), Some(e)) if s > 0 && e > 0 => ("series", format!("{}:{}:{}", clean_imdb, s, e)),
+        _ => ("movie", clean_imdb.to_string()),
+    };
+    let encoded_name: String = video_file_name
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{:02X}", b),
+        })
+        .collect();
+    let addon_url = format!(
+        "https://opensubtitles-v3.strem.io/subtitles/{}/{}/videoHash={}&videoSize={}&filename={}.json",
+        media_type, query_id, os_hash, file_size, encoded_name
+    );
+
+    let Ok(Ok(resp)) = tokio::time::timeout(
+        Duration::from_secs(7),
+        http_client
+            .get(&addon_url)
+            .header("User-Agent", "Stremio/4.4 (Decco AutoSync)")
+            .send(),
+    )
+    .await
+    else {
+        return (None, Vec::new(), Some(os_hash));
+    };
+    if !resp.status().is_success() {
+        return (None, Vec::new(), Some(os_hash));
+    }
+    let Ok(json_val) = resp.json::<serde_json::Value>().await else {
+        return (None, Vec::new(), Some(os_hash));
+    };
+    let Some(subs) = json_val.get("subtitles").and_then(|v| v.as_array()) else {
+        return (None, Vec::new(), Some(os_hash));
+    };
+
+    let target_norm = norm_sub_lang_key(target_lang);
+    let file_lower = video_file_name.to_ascii_lowercase();
+
+    // Rank OpenSubtitles results: exact hash match ("m":"h") first, then releaseGroup/releaseFormat match
+    let mut ranked: Vec<(i32, usize, &serde_json::Value)> = subs
+        .iter()
+        .take(40)
+        .enumerate()
+        .map(|(idx, item)| {
+            let mut score = 0i32;
+            if item.get("m").and_then(|v| v.as_str()) == Some("h") {
+                score += 100;
+            }
+            if let Some(rg) = item.get("releaseGroup").and_then(|v| v.as_str()) {
+                let rg_l = rg.trim().to_ascii_lowercase();
+                if rg_l.len() >= 3 && file_lower.contains(&rg_l) {
+                    score += 40;
+                }
+            }
+            if let Some(rf) = item.get("releaseFormat").and_then(|v| v.as_str()) {
+                let rf_l = rf.trim().to_ascii_lowercase();
+                if rf_l.len() >= 3 && file_lower.contains(&rf_l) {
+                    score += 20;
+                }
+            }
+            (score, idx, item)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut direct_match: Option<(String, String)> = None;
+    let mut ref_urls: Vec<String> = Vec::new();
+
+    for (_, idx, item) in ranked.iter().take(24) {
+        let Some(url) = item.get("url").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        let sub_lang = item.get("lang").and_then(|v| v.as_str()).unwrap_or("");
+        let sub_norm = norm_sub_lang_key(sub_lang);
+        let sub_id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| format!("osv3-hash-{}", s))
+            .unwrap_or_else(|| format!("osv3-hash-{}", idx));
+
+        if direct_match.is_none() && !target_norm.is_empty() && sub_norm == target_norm {
+            if let Ok(Ok(sub_resp)) = tokio::time::timeout(
+                Duration::from_secs(6),
+                http_client
+                    .get(url)
+                    .header("User-Agent", "Decco/2.0 (SubtitleAutoSync)")
+                    .send(),
+            )
+            .await
+            {
+                if sub_resp.status().is_success() {
+                    if let Ok(bytes) = sub_resp.bytes().await {
+                        let text = decode_subtitle_bytes(&bytes);
+                        let cues = parse_subtitle_cues(&text);
+                        if cues.len() >= 8 {
+                            info!(
+                                "[Subtitles/AutoSync] Direct OpenSubtitles videoHash match ({}, {} cues)",
+                                sub_id,
+                                cues.len()
+                            );
+                            direct_match = Some((sub_id, url.to_string()));
+                            return (direct_match, Vec::new(), Some(os_hash));
+                        }
+                    }
+                }
+            }
+        } else if ref_urls.len() < 2 && (sub_norm == "en" || sub_norm == "es" || ref_urls.is_empty()) {
+            ref_urls.push(url.to_string());
+        }
+    }
+
+    let mut refs = Vec::new();
+    for url in ref_urls {
+        if let Ok(Ok(sub_resp)) = tokio::time::timeout(
+            Duration::from_secs(6),
+            http_client
+                .get(&url)
+                .header("User-Agent", "Decco/2.0 (SubtitleAutoSync)")
+                .send(),
+        )
+        .await
+        {
+            if sub_resp.status().is_success() {
+                if let Ok(bytes) = sub_resp.bytes().await {
+                    let text = decode_subtitle_bytes(&bytes);
+                    let cues = parse_subtitle_cues(&text);
+                    if cues.len() >= 8 {
+                        if let Some(r) = ReferenceTrack::from_cues(&cues) {
+                            info!(
+                                "[Subtitles/AutoSync] Using OpenSubtitles videoHash reference ({} cues)",
+                                cues.len()
+                            );
+                            refs.push(r);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (None, refs, Some(os_hash))
 }
 
 fn is_text_subtitle_codec(codec: &str) -> bool {
@@ -1511,12 +1843,12 @@ fn is_text_subtitle_codec(codec: &str) -> bool {
     )
 }
 
-async fn extract_reference_cues(proxy_url: &str, track_index: usize) -> Option<Vec<(u64, u64)>> {
-    let mut child = spawn_subtitle_extractor(proxy_url, track_index).await.ok()?;
+async fn extract_reference_cues(source: &str, track_index: usize) -> Option<Vec<(u64, u64)>> {
+    let mut child = spawn_subtitle_extractor(source, track_index).await.ok()?;
     let mut stdout = child.stdout.take()?;
     let mut buf = Vec::with_capacity(64 * 1024);
 
-    let read_res = tokio::time::timeout(Duration::from_secs(14), async {
+    let read_res = tokio::time::timeout(Duration::from_secs(8), async {
         let mut chunk = [0u8; 8192];
         loop {
             match stdout.read(&mut chunk).await {
@@ -1564,7 +1896,8 @@ async fn handle_auto_sync_subtitles(
         .into_response();
     }
 
-    let embedded_tracks = {
+    let started_at = std::time::Instant::now();
+    let (embedded_tracks, video_file_name, video_file_len, local_complete_path) = {
         let guard = state.torrent_mgr.active_engines.read();
         let Some(eng) = guard.get(&clean_hash) else {
             return (
@@ -1573,30 +1906,49 @@ async fn handle_auto_sync_subtitles(
             )
                 .into_response();
         };
-        if eng.video_file.is_none() {
+        let Some(vf) = eng.video_file.as_ref() else {
             return (
                 StatusCode::NOT_FOUND,
                 Json(json!({ "matched": false, "reason": "video_not_found" })),
             )
                 .into_response();
-        }
-        eng.embedded_subtitles.clone().unwrap_or_default()
+        };
+        let local_path = if (eng.is_mock || eng.progress >= 1.0) && vf.path.is_file() {
+            Some(vf.path.to_string_lossy().to_string())
+        } else {
+            None
+        };
+        (
+            eng.embedded_subtitles.clone().unwrap_or_default(),
+            vf.name.clone(),
+            vf.length,
+            local_path,
+        )
     };
 
     let port = *state.torrent_mgr.primary_port.read();
     let proxy_url = format!("http://127.0.0.1:{}/proxy/{}", port, clean_hash);
+    let ffmpeg_source = local_complete_path.as_deref().unwrap_or(&proxy_url);
 
     // 1. Primary (cross-platform, zero-ffmpeg): pure-Rust Matroska (MKV/WebM) cue extractor.
-    //    Works standalone on Android Mobile, Android TV, and Desktop without ffprobe/ffmpeg.
+    //    Bounded to 9s so total auto-sync stays well inside the 25s client timeout.
     let mut references: Vec<ReferenceTrack> = Vec::new();
-    let mkv_tracks = extract_mkv_subtitle_cues_from_url(
-        &state.http_client,
-        &proxy_url,
-        state.auth_token.as_deref(),
+    let mkv_tracks = tokio::time::timeout(
+        Duration::from_secs(9),
+        extract_mkv_subtitle_cues_from_url(
+            &state.http_client,
+            &proxy_url,
+            state.auth_token.as_deref(),
+        ),
     )
-    .await;
+    .await
+    .unwrap_or_default();
+    let mkv_debug: Vec<String> = mkv_tracks
+        .iter()
+        .map(|t| format!("#{}({}:{}:{}cues)", t.track_number, t.language, t.codec_id, t.cues.len()))
+        .collect();
     for track in mkv_tracks.into_iter().take(2) {
-        if track.cues.len() >= 8 {
+        if track.cues.len() >= 4 {
             if let Some(reference) = ReferenceTrack::from_cues(&track.cues) {
                 info!(
                     "[Subtitles/AutoSync] Pure-Rust MKV reference track #{} ({}, {} cues)",
@@ -1610,8 +1962,10 @@ async fn handle_auto_sync_subtitles(
     }
 
     // 2. Fallback (Desktop / non-MKV like MP4 mov_text, or MKV before ffprobe finished):
-    //    Try ffmpeg extraction; if embedded_tracks isn't probed yet, probe track 0 directly.
-    if references.is_empty() {
+    //    Try at most 1 track with an 8s cap if we still have time budget (< 12s elapsed).
+    let mut ffmpeg_tried = false;
+    if references.is_empty() && started_at.elapsed() < Duration::from_secs(12) {
+        ffmpeg_tried = true;
         let mut ref_indices: Vec<usize> = Vec::new();
         if let Some(explicit) = payload.reference_track_index {
             ref_indices.push(explicit);
@@ -1632,7 +1986,7 @@ async fn handle_auto_sync_subtitles(
                 };
                 (forced_penalty, lang_rank, t.track_index)
             });
-            for t in text_tracks.into_iter().take(2) {
+            for t in text_tracks.into_iter().take(1) {
                 ref_indices.push(t.track_index);
             }
         } else {
@@ -1641,10 +1995,61 @@ async fn handle_auto_sync_subtitles(
         }
 
         for track_idx in ref_indices {
-            if let Some(cues) = extract_reference_cues(&proxy_url, track_idx).await {
+            if let Some(cues) = extract_reference_cues(ffmpeg_source, track_idx).await {
                 if let Some(reference) = ReferenceTrack::from_cues(&cues) {
                     references.push(reference);
                 }
+            }
+        }
+    }
+
+    // 3. Universal Fallback (works on MP4, MKVs without embedded subs, Android & Desktop):
+    //    Compute 64-bit OpenSubtitles videoHash + videoSize (64KB head + 64KB tail) and query OpenSubtitles v3.
+    let mut os_hash_tried = false;
+    let mut computed_os_hash: Option<String> = None;
+    if references.is_empty() && started_at.elapsed() < Duration::from_secs(15) {
+        if let Some(ref imdb) = payload.imdb_id {
+            os_hash_tried = true;
+            let target_lang = payload.language.as_deref().unwrap_or("");
+            if let Ok((direct_hash_match, hash_refs, os_hash_opt)) = tokio::time::timeout(
+                Duration::from_secs(8),
+                fetch_opensubtitles_hash_reference(
+                    &state.http_client,
+                    &proxy_url,
+                    state.auth_token.as_deref(),
+                    imdb,
+                    payload.season,
+                    payload.episode,
+                    target_lang,
+                    &video_file_name,
+                ),
+            )
+            .await
+            {
+                computed_os_hash = os_hash_opt;
+
+                if let Some((best_id, best_url)) = direct_hash_match {
+                    return Json(json!({
+                        "matched": true,
+                        "bestId": best_id,
+                        "bestUrl": best_url,
+                        "offsetMs": 0,
+                        "score": 0.96,
+                        "method": "opensubtitles_hash",
+                        "evaluatedCount": 1,
+                        "debug": {
+                            "engineVersion": env!("CARGO_PKG_VERSION"),
+                            "videoFile": video_file_name,
+                            "videoSize": video_file_len,
+                            "mkvTracks": mkv_debug,
+                            "ffmpegTried": ffmpeg_tried,
+                            "osHashTried": os_hash_tried,
+                            "osHash": computed_os_hash
+                        }
+                    }))
+                    .into_response();
+                }
+                references.extend(hash_refs);
             }
         }
     }
@@ -1653,7 +2058,19 @@ async fn handle_auto_sync_subtitles(
         return Json(json!({
             "matched": false,
             "reason": "no_embedded_reference",
-            "evaluatedCount": 0
+            "evaluatedCount": 0,
+            "debug": {
+                "engineVersion": env!("CARGO_PKG_VERSION"),
+                "videoFile": video_file_name,
+                "videoSize": video_file_len,
+                "probedEmbeddedCount": embedded_tracks.len(),
+                "mkvTracks": mkv_debug,
+                "ffmpegTried": ffmpeg_tried,
+                "osHashTried": os_hash_tried,
+                "osHash": computed_os_hash,
+                "imdbId": payload.imdb_id,
+                "language": payload.language
+            }
         }))
         .into_response();
     }
@@ -1661,29 +2078,42 @@ async fn handle_auto_sync_subtitles(
     let mut evaluated = 0usize;
     let mut best_match: Option<(String, String, i64, f64)> = None;
 
-    for cand in payload.candidates.iter().take(6) {
-        let target = cand.url.trim();
-        if !(target.starts_with("http://") || target.starts_with("https://")) {
-            continue;
-        }
-        let Ok(resp) = state
-            .http_client
-            .get(target)
-            .header("User-Agent", "Decco/2.0 (SubtitleAutoSync)")
-            .send()
+    // Fetch up to 6 external subtitle candidates in parallel (6s per-candidate cap)
+    // instead of sequentially (previously up to 6 x 12s = 72s).
+    let fetch_futs = payload.candidates.iter().take(6).map(|cand| {
+        let client = state.http_client.clone();
+        let id = cand.id.clone();
+        let url = cand.url.clone();
+        async move {
+            let target = url.trim();
+            if !(target.starts_with("http://") || target.starts_with("https://")) {
+                return None;
+            }
+            let fetched = tokio::time::timeout(Duration::from_secs(6), async {
+                let resp = client
+                    .get(target)
+                    .header("User-Agent", "Decco/2.0 (SubtitleAutoSync)")
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let bytes = resp.bytes().await.ok()?;
+                if bytes.len() > 4 * 1024 * 1024 {
+                    return None;
+                }
+                Some(bytes)
+            })
             .await
-        else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
+            .ok()??;
+            Some((id, url, fetched))
         }
-        let Ok(bytes) = resp.bytes().await else {
-            continue;
-        };
-        if bytes.len() > 4 * 1024 * 1024 {
-            continue;
-        }
+    });
+
+    let fetched_candidates = futures_util::future::join_all(fetch_futs).await;
+    for item in fetched_candidates.into_iter().flatten() {
+        let (cand_id, cand_url, bytes) = item;
         let text = decode_subtitle_bytes(&bytes);
         let cues = parse_subtitle_cues(&text);
         if cues.len() < 15 {
@@ -1696,9 +2126,8 @@ async fn handle_auto_sync_subtitles(
                 .as_ref()
                 .map_or(true, |(_, _, _, best_score)| res.score > *best_score);
             if is_better {
-                best_match = Some((cand.id.clone(), cand.url.clone(), res.offset_ms, res.score));
+                best_match = Some((cand_id, cand_url, res.offset_ms, res.score));
             }
-            // Early exit on very high confidence match
             if res.score >= 0.94 {
                 break;
             }

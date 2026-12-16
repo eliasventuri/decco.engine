@@ -1,6 +1,6 @@
 use crate::cache::CacheManager;
 use crate::config::{
-    build_episode_pattern, build_magnet_uri, is_sample_video, is_video_file, EngineConfig,
+    build_episode_pattern, build_magnet_uri, is_sample_video, is_video_file, now_ms, EngineConfig,
     DEFAULT_TORRENT_LISTEN_PORT, MAX_CACHED_STREAM_SEEDS_DEFAULT, MAX_CACHED_STREAM_SEEDS_TV,
     MAX_REQUEST_WINDOW_DEFAULT, MAX_REQUEST_WINDOW_TV, METERED_UPLOAD_LIMIT_BPS,
     PEER_LIMIT_DEFAULT, PEER_LIMIT_TV, READAHEAD_WINDOW_BYTES, RUNTIME_WORKER_THREADS_DEFAULT,
@@ -11,6 +11,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -466,6 +467,8 @@ pub struct TorrentEngineManager {
     pub cache: Arc<CacheManager>,
     pub active_engines: Arc<RwLock<HashMap<String, StreamEngineState>>>,
     pub active_streaming_hash: Arc<RwLock<Option<String>>>,
+    pub last_stream_activity_ms: Arc<AtomicU64>,
+    pub active_proxy_streams: Arc<AtomicUsize>,
     pub stop_grace_timers: Arc<RwLock<HashMap<String, JoinHandle<()>>>>,
     pub is_metered: Arc<RwLock<bool>>,
     pub primary_port: Arc<RwLock<u16>>,
@@ -484,6 +487,8 @@ impl TorrentEngineManager {
             cache,
             active_engines: Arc::new(RwLock::new(HashMap::new())),
             active_streaming_hash: Arc::new(RwLock::new(None)),
+            last_stream_activity_ms: Arc::new(AtomicU64::new(0)),
+            active_proxy_streams: Arc::new(AtomicUsize::new(0)),
             stop_grace_timers: Arc::new(RwLock::new(HashMap::new())),
             is_metered: Arc::new(RwLock::new(false)),
             primary_port: Arc::new(RwLock::new(crate::config::DEFAULT_PRIMARY_PORT)),
@@ -493,6 +498,26 @@ impl TorrentEngineManager {
             #[cfg(feature = "rqbit-backend")]
             rqbit_handles: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub fn touch_stream_activity(&self) {
+        self.last_stream_activity_ms
+            .store(now_ms(), Ordering::Relaxed);
+    }
+
+    pub fn touch_stream_activity_if_active(&self, hash: &str) {
+        let clean = hash.trim().to_ascii_lowercase();
+        if self.active_streaming_hash.read().as_deref() == Some(clean.as_str()) {
+            self.touch_stream_activity();
+        }
+    }
+
+    pub fn is_stream_activity_stale(&self, max_idle_ms: u64) -> bool {
+        let last = self.last_stream_activity_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        now_ms().saturating_sub(last) > max_idle_ms
     }
 
     /// Returns hashes of actively playing or downloading engines (excluding passive `"seeding"`
@@ -830,6 +855,7 @@ impl TorrentEngineManager {
         self.cancel_stop_grace_timeout(&clean_hash);
         if is_streaming_mode {
             *self.active_streaming_hash.write() = Some(clean_hash.clone());
+            self.touch_stream_activity();
         }
 
         // Check if already active and update episode selection if needed
@@ -1575,6 +1601,12 @@ impl TorrentEngineManager {
             }
         }
         let removed = self.active_engines.write().remove(&clean_hash);
+        {
+            let mut active_stream = self.active_streaming_hash.write();
+            if active_stream.as_deref() == Some(clean_hash.as_str()) {
+                *active_stream = None;
+            }
+        }
         if let Some(ref eng) = removed {
             info!("[Engine] Destroyed streaming engine (async) for {}", clean_hash);
             return Some(eng.save_dir.clone());
@@ -1633,6 +1665,12 @@ impl TorrentEngineManager {
             }
         }
         let removed = self.active_engines.write().remove(&clean_hash);
+        {
+            let mut active_stream = self.active_streaming_hash.write();
+            if active_stream.as_deref() == Some(clean_hash.as_str()) {
+                *active_stream = None;
+            }
+        }
         if let Some(ref eng) = removed {
             info!("[Engine] Destroyed streaming engine for {}", clean_hash);
             return Some(eng.save_dir.clone());
@@ -1991,6 +2029,7 @@ impl TorrentEngineManager {
         let target = target_hash.trim().to_ascii_lowercase();
         self.cancel_stop_grace_timeout(&target);
         *self.active_streaming_hash.write() = Some(target.clone());
+        self.touch_stream_activity();
 
         let entries: Vec<(String, String)> = self
             .active_engines
